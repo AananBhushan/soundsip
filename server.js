@@ -176,12 +176,12 @@ async function supabaseGet(pathAndQuery) {
   return res.json();
 }
 
-async function listRecipientTokens(roomId) {
+async function listRecipientTokens(roomId, excludeUserId) {
   // Signed-in players only: user_id is stamped when the JWT session is active
   // (migration-push-users.sql) — anonymous players cannot own device tokens.
-  const players = await supabaseGet(
-    `battle_players?select=user_id&room_id=eq.${encodeURIComponent(roomId)}&user_id=not.is.null`
-  );
+  let filter = `battle_players?select=user_id&room_id=eq.${encodeURIComponent(roomId)}&user_id=not.is.null`;
+  if (excludeUserId) filter += `&user_id=neq.${encodeURIComponent(excludeUserId)}`;
+  const players = await supabaseGet(filter);
   const userIds = [...new Set(players.map((p) => p.user_id).filter(Boolean))];
   if (userIds.length === 0) return { tokens: [], players: [] };
   const rows = await supabaseGet(
@@ -232,7 +232,7 @@ app.post('/api/push/join', async (req, res) => {
     if (!SUPABASE_URL || !SUPABASE_SERVICE_KEY) {
       return res.status(500).json({ error: 'SUPABASE_URL / SUPABASE_SERVICE_KEY not configured on server' });
     }
-    const { room_id: roomId, nickname } = req.body || {};
+    const { room_id: roomId, nickname, user_id: joinerId } = req.body || {};
     if (!roomId || typeof roomId !== 'string' || !/^[A-Z0-9]{6}$/.test(roomId)) {
       return res.status(400).json({ error: 'room_id must be a 6-character room code' });
     }
@@ -240,7 +240,7 @@ app.post('/api/push/join', async (req, res) => {
       return res.status(400).json({ error: 'nickname is required' });
     }
 
-    const { tokens } = await listRecipientTokens(roomId);
+    const { tokens } = await listRecipientTokens(roomId, joinerId);
     if (tokens.length === 0) return res.json({ sent: 0, failed: 0, recipients: 0 });
 
     const projectId = (() => {
