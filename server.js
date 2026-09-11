@@ -17,6 +17,10 @@ const jiosaavnAppPromise = import('./jiosaavn-bridge.mjs').then(
   () => null
 );
 
+// Hybrid music recommender: TF-IDF + K-Means + cosine + popularity bias.
+// Pure JS (no ML deps) so it runs on Render out of the box.
+const hybridRec = require('./hybrid-recommender');
+
 const app = express();
 const PORT = process.env.PORT || 8080;
 
@@ -223,6 +227,27 @@ function toClientSong(row) {
     cover: storageUrl('covers', row.cover_path),
     genre: row.genre || '',
     playCount: Number(row.playCount) || Number(row.play_count) || 0
+  };
+}
+
+// Client-compatible song shape for hybrid recommendations. Unlike toClientSong,
+// this handles BOTH library rows (file_path/cover_path) and enriched JioSaavn
+// objects (already-formed file/cover URLs) so hybrid mixed recs keep streams.
+function toClientHybridSong(row) {
+  const jio = row.isJioSaavn;
+  return {
+    id: row.id,
+    title: row.title,
+    artist: row.artist,
+    album: row.album || '',
+    duration: row.duration || 0,
+    file: row.file || (jio ? '' : storageUrl('songs', row.file_path)),
+    cover: row.cover || (jio ? '' : storageUrl('covers', row.cover_path)),
+    genre: row.genre || '',
+    language: row.language || '',
+    year: row.year || '',
+    playCount: Number(row.playCount) || Number(row.play_count) || 0,
+    isJioSaavn: !!jio
   };
 }
 
@@ -689,9 +714,11 @@ async function jiosaavnRequest(path) {
   return res.json();
 }
 
-// Map a JioSaavn SongModel to the client's Player song shape.
+// Map a JioSaavn SongModel to the client's Player song shape, enriching it
+// with extra features (year, genre, play_count) for the hybrid recommender.
 function jiosaavnToSong(s) {
   const primary = (s.artists && Array.isArray(s.artists.primary)) ? s.artists.primary : [];
+  const featured = (s.artists && Array.isArray(s.artists.all)) ? s.artists.all : [];
   const img = Array.isArray(s.image) ? s.image : [];
   const dl = Array.isArray(s.downloadUrl) ? s.downloadUrl : [];
   const cover = (img.find((d) => /500x500/.test(d.quality)) || img[img.length - 1] || {}).url || '';
@@ -700,15 +727,38 @@ function jiosaavnToSong(s) {
     || dl.find((d) => /96kbps/.test(d.quality))
     || dl.find((d) => /48kbps/.test(d.quality))
     || dl[dl.length - 1] || {}).url || '';
+
+  // Genre/mood: fall back to the track type / subtitle when no explicit genre.
+  let genre = (s.more_info && s.more_info.genre) || s.genre || '';
+  if (!genre) {
+    const subtitle = String(s.subtitle || '').toLowerCase();
+    if (/hindi|bollywood/i.test(subtitle)) genre = 'Bollywood';
+    else if (/tamil/i.test(subtitle)) genre = 'Tamil';
+    else if (/telugu/i.test(subtitle)) genre = 'Telugu';
+    else if (/punjabi/i.test(subtitle)) genre = 'Punjabi';
+    else if (/pop/i.test(subtitle)) genre = 'Pop';
+    else if (/rock/i.test(subtitle)) genre = 'Rock';
+    else genre = s.language || '';
+  }
+
   return {
     id: s.id,
-    title: s.name || 'Untitled',
+    title: (s.name || 'Untitled').replace(/&quot;/g, '"').replace(/&amp;/g, '&'),
     artist: primary.map((a) => a.name).filter(Boolean).join(', '),
-    album: (s.album && s.album.name) || '',
-    duration: Number(s.duration) || 0,
+    artistList: primary.map((a) => a.name).filter(Boolean),
+    album: (s.album && s.album.name) || (s.more_info && s.more_info.album) || '',
+    duration: Number(s.duration) || Number((s.more_info && s.more_info.duration)) || 0,
     file,
     cover,
     language: s.language || '',
+    year: s.year || (s.more_info && s.more_info.year) || '',
+    genre,
+    subtitle: s.subtitle || '',
+    type: s.type || '',
+    label: (s.more_info && s.more_info.label) || '',
+    playCount: Number(s.play_count) || 0,
+    hasLyrics: !!s.hasLyrics,
+    featured_artists: featured.filter((a) => a && !primary.includes(a)).map((a) => a.name).filter(Boolean),
     isJioSaavn: true
   };
 }
@@ -731,46 +781,126 @@ app.get('/api/jiosaavn/home', async (req, res) => {
 
     const rails = [];
 
-    // Made for you — from the user's most recent JioSaavn plays (song suggestions).
-    let seeds = [];
+    // ---------- Gather seeds (user's JioSaavn + library plays/favorites) ----------
+    const jioSeeds = [];
+    const libSeeds = [];
     if (uid && SUPABASE_URL && SUPABASE_SERVICE_KEY) {
       try {
-        const rows = await supabaseGet(
-          `recently_played?select=song_id&user_id=eq.${encodeURIComponent(uid)}&order=played_at.desc&limit=12`
-        );
-        for (const r of rows) {
-          if (isJioSaavnId(r.song_id) && !seeds.includes(String(r.song_id))) seeds.push(String(r.song_id));
-          if (seeds.length >= 3) break;
+        const [recentRows, favRows] = await Promise.all([
+          supabaseGet(`recently_played?select=song_id&user_id=eq.${encodeURIComponent(uid)}&order=played_at.desc&limit=12`),
+          supabaseGet(`favorites?select=song_id&user_id=eq.${encodeURIComponent(uid)}&limit=100`)
+        ]);
+        const seedIds = [...new Set([
+          ...recentRows.map((r) => String(r.song_id)),
+          ...favRows.map((r) => String(r.song_id))
+        ])].slice(0, 20);
+        const seenJio = new Set();
+        const seenLib = new Set();
+        for (const id of seedIds) {
+          if (isJioSaavnId(id) && !seenJio.has(id)) {
+            seenJio.add(id);
+            jioSeeds.push(String(id));
+          } else if (!seenLib.has(id)) {
+            seenLib.add(id);
+            libSeeds.push(id);
+          }
         }
       } catch (err) { /* personalization optional */ }
     }
 
-    if (seeds.length) {
+    // ---------- Enrich JioSaavn seeds (fetch full metadata by IDs) ----------
+    const enrichedJioSeeds = [];
+    if (jioSeeds.length > 0) {
       try {
-        const sug = await jiosaavnRequest('/api/songs/' + encodeURIComponent(seeds[0]) + '/suggestions?limit=12');
-        const items = (sug.data || []).map(jiosaavnToSong).filter((s) => s.file);
-        if (items.length) rails.push({ id: 'made', title: 'Made for you', items });
-      } catch (err) { /* skip */ }
+        for (let i = 0; i < jioSeeds.length; i += 10) {
+          const chunk = jioSeeds.slice(i, i + 10);
+          const body = await jiosaavnRequest('/api/songs?ids=' + encodeURIComponent(chunk.join(',')));
+          const raws = (body.data && Array.isArray(body.data)) ? body.data : [];
+          for (const raw of raws) {
+            const s = jiosaavnToSong(raw);
+            if (s && s.file) enrichedJioSeeds.push(s);
+          }
+        }
+      } catch (err) { /* skip un-enrichable seeds */ }
     }
 
-    // Trending — a broad curated rail so guests & users always see something.
-    const TRENDING_QUERIES = ['hindi hits', 'english hits', 'pop', 'love songs', 'party'];
+    // ---------- Enrich library seeds (from in-memory catalog) ----------
+    const enrichedLibSeeds = [];
+    {
+      const catalog = await loadCatalog();
+      const byId = new Map(catalog.map((s) => [String(s.id), s]));
+      for (const id of libSeeds) {
+        const row = byId.get(String(id));
+        if (row) enrichedLibSeeds.push({
+          id: row.id,
+          title: row.title,
+          artist: row.artist,
+          album: row.album || '',
+          duration: Number(row.duration) || 0,
+          genre: row.genre || '',
+          language: row.language || '',
+          year: row.year || '',
+          playCount: Number(row.play_count) || 0,
+          isJioSaavn: false,
+          file: storageUrl('songs', row.file_path),
+          cover: storageUrl('covers', row.cover_path)
+        });
+      }
+    }
+
+    const allSeeds = [...enrichedJioSeeds, ...enrichedLibSeeds];
+
+    // ---------- Build candidate pool from trending queries ----------
+    const TRENDING_QUERIES = ['hindi hits', 'english hits', 'pop', 'love songs', 'party', 'punjabi', 'tamil hits', 'retro'];
+    const seen = new Set();
+    const candidatePool = [];
     try {
-      const seen = new Set();
-      const items = [];
       for (const q of TRENDING_QUERIES) {
-        const rows = await jiosaavnSearchSongs(q, 6);
+        const rows = await jiosaavnSearchSongs(q, 8);
         for (const r of rows) {
           const s = jiosaavnToSong(r);
           if (!s.file || seen.has(String(s.id))) continue;
           seen.add(String(s.id));
-          items.push(s);
-          if (items.length >= 12) break;
+          candidatePool.push(s);
+          if (candidatePool.length >= 60) break;
         }
-        if (items.length >= 12) break;
+        if (candidatePool.length >= 60) break;
       }
-      if (items.length) rails.push({ id: 'trending', title: 'Trending now', items });
     } catch (err) { /* skip */ }
+
+    // ---------- Made for you (hybrid scorer) ----------
+    if (allSeeds.length && candidatePool.length) {
+      try {
+        const recs = hybridRec.recommend(allSeeds, candidatePool, { limit: 12 });
+        if (recs.length) {
+          const seedNames = allSeeds.slice(0, 3).map((x) => x.title).filter(Boolean);
+          const reason = seedNames.length
+            ? 'Powered by ' + seedNames[0] + (seedNames.length > 1 ? ' +' + (seedNames.length - 1) + ' more' : '')
+            : 'Made for you';
+          rails.push({
+            id: 'made',
+            title: 'Made for you',
+            reason,
+            items: recs.map((r) => ({
+              ...toClientHybridSong(r.song),
+              match: Math.min(100, Math.round(r.score * 100)),
+              why: r.why
+            }))
+          });
+        }
+      } catch (err) { /* skip if scoring fails */ }
+    }
+
+    // ---------- Trending (fallback when no personalization) ----------
+    if (candidatePool.length) {
+      // Trend rank: by playCount within the fetched pool
+      const trending = candidatePool
+        .slice()
+        .sort((a, b) => (Number(b.playCount) || 0) - (Number(a.playCount) || 0))
+        .slice(0, 12)
+        .map(toClientHybridSong);
+      rails.push({ id: 'trending', title: 'Trending now', items: trending });
+    }
 
     if (!rails.length) throw new Error('No JioSaavn rails could be built');
 

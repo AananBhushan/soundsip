@@ -18,9 +18,9 @@ import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const REPO = join(HERE, '..', 'jiosaavn-api');
+const REPO = join(HERE, 'jiosaavn-api');
 const DIST = join(REPO, 'dist', 'server.js');
-const LOADER = join(HERE, '..', 'jiosaavn-loader.mjs');
+const LOADER = join(HERE, 'jiosaavn-loader.mjs');
 const toFileUrl = (p) => new URL('file:///' + p.replace(/\\/g, '/').replace(/^\/+/, '')).href;
 
 let app = null;

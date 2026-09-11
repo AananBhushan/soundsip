@@ -6,7 +6,8 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "dev": "node server.js"
+    "dev": "node server.js",
+    "postinstall": "cd jiosaavn-api && npm install --omit=dev --ignore-scripts --no-audit --no-fund"
   },
   "engines": {
     "node": ">=18"
