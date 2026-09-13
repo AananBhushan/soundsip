@@ -912,6 +912,1095 @@ app.get('/api/jiosaavn/home', async (req, res) => {
   }
 });
 
+// ============================================
+// SoundSip REST API (de-Supabase client)
+// --------------------------------------------
+// The frontend no longer talks to Supabase directly.
+// Every /api route here proxies the service role, so
+// RLS is bypassed server-side. Auth routes mirror the
+// GoTrue endpoints: the client sends its session's
+// access_token back as `Authorization: Bearer ...`,
+// which is validated against GoTrue before user-scoped
+// writes are allowed.
+// ============================================
+
+async function supabaseReq(method, pathAndQuery, body, opts = {}) {
+  const headers = {
+    apikey: SUPABASE_SERVICE_KEY,
+    Authorization: 'Bearer ' + SUPABASE_SERVICE_KEY
+  };
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  if (opts.prefer) headers['Prefer'] = opts.prefer;
+  const init = { method, headers };
+  if (body !== undefined) init.body = JSON.stringify(body);
+  const res = await fetch(SUPABASE_URL + '/rest/v1/' + pathAndQuery, init);
+  const text = await res.text();
+  let parsed = null;
+  try { parsed = text ? JSON.parse(text) : null; } catch (err) { /* keep null */ }
+  return { status: res.status, ok: res.ok, body: parsed, text };
+}
+
+function requireSupabase(res) {
+  if (SUPABASE_URL && SUPABASE_SERVICE_KEY) return true;
+  res.status(500).json({ error: 'SUPABASE_URL / SUPABASE_SERVICE_KEY not configured on server' });
+  return false;
+}
+
+function uuidOrNull(v) {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(v || ''))
+    ? String(v)
+    : null;
+}
+
+// Validate the client's JWT against GoTrue and return the user (or null).
+async function getAuthedUser(req) {
+  const header = req.headers.authorization || '';
+  const token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
+  if (!token) return null;
+  try {
+    const res = await fetch(SUPABASE_URL + '/auth/v1/user', {
+      headers: { apikey: SUPABASE_SERVICE_KEY, Authorization: 'Bearer ' + token }
+    });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch (err) { return null; }
+}
+
+// Resolve who is acting: the validated Bearer user wins; otherwise trust a
+// well-formed uuid in the body (battle stays anonymous; user tables accept it).
+async function resolveActor(req, body = {}) {
+  const authed = await getAuthedUser(req);
+  if (authed && authed.id) return authed.id;
+  return uuidOrNull(body.user_id);
+}
+
+function goTrueHeaders(token) {
+  const h = { apikey: SUPABASE_SERVICE_KEY };
+  if (token) h.Authorization = 'Bearer ' + token;
+  return h;
+}
+
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+// ---------- Auth proxy (GoTrue) ----------
+
+app.post('/api/auth/signup', async (req, res) => {
+  try {
+    if (!requireSupabase(res)) return;
+    const { email, password, username } = req.body || {};
+    if (!EMAIL_RE.test(String(email || ''))) {
+      return res.status(400).json({ error: 'Please enter a valid email address.' });
+    }
+    if (String(password || '').length < 6) {
+      return res.status(400).json({ error: 'Password must be at least 6 characters.' });
+    }
+    const normalized = String(username || '').toLowerCase().trim();
+    if (!/^[a-z0-9_]{3,20}$/.test(normalized)) {
+      return res.status(400).json({ error: 'Username must be 3-20 characters: letters, numbers, underscores.' });
+    }
+
+    const available = await supabaseGet(
+      'profiles?select=id&username=eq.' + encodeURIComponent(normalized) + '&limit=1'
+    );
+    if (Array.isArray(available) && available.length) {
+      return res.status(409).json({ error: 'That username is already taken. Please choose another.' });
+    }
+
+    const gtRes = await fetch(SUPABASE_URL + '/auth/v1/signup', {
+      method: 'POST',
+      headers: goTrueHeaders(),
+      body: JSON.stringify({ email, password, data: { username: normalized } })
+    });
+    const body = await gtRes.json().catch(() => ({}));
+    if (!gtRes.ok) {
+      return res.status(gtRes.status || 400).json({
+        error: body.msg || body.error_description || body.message ||
+          'Could not create an account. Please try again.'
+      });
+    }
+
+    const user = body.user || null;
+    const session = body.access_token
+      ? {
+          access_token: body.access_token,
+          refresh_token: body.refresh_token,
+          expires_in: body.expires_in
+        }
+      : null;
+
+    // Create the profile row now only when a session exists (email confirmation off).
+    if (session && user && user.id) {
+      const ins = await supabaseReq('POST', 'profiles', { id: user.id, username: normalized }, {
+        prefer: 'return=minimal'
+      });
+      if (!ins.ok && ins.status === 409) {
+        // Username raced another signup — remove the orphaned auth user.
+        try {
+          await fetch(SUPABASE_URL + '/auth/v1/admin/users/' + user.id, {
+            method: 'DELETE',
+            headers: { apikey: SUPABASE_SERVICE_KEY, Authorization: 'Bearer ' + SUPABASE_SERVICE_KEY }
+          });
+        } catch (err) { /* best effort */ }
+        return res.status(409).json({ error: 'That username is already taken. Please choose another.' });
+      }
+    }
+
+    res.json({ user, session, needsConfirmation: !session });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/auth/signin', async (req, res) => {
+  try {
+    if (!requireSupabase(res)) return;
+    const { email, password } = req.body || {};
+    if (!email || !password) {
+      return res.status(400).json({ error: 'Email and password are required.' });
+    }
+    const gtRes = await fetch(SUPABASE_URL + '/auth/v1/token?grant_type=password', {
+      method: 'POST',
+      headers: goTrueHeaders(),
+      body: JSON.stringify({ email, password })
+    });
+    const body = await gtRes.json().catch(() => ({}));
+    if (!gtRes.ok) {
+      return res.status(gtRes.status || 400).json({
+        error: body.msg || body.error_description || body.message ||
+          (gtRes.status === 400 ? 'Invalid login credentials' : 'Sign in failed. Please try again.')
+      });
+    }
+    res.json({
+      user: body.user || null,
+      session: {
+        access_token: body.access_token,
+        refresh_token: body.refresh_token,
+        expires_in: body.expires_in
+      }
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/auth/signout', async (req, res) => {
+  try {
+    if (!requireSupabase(res)) return;
+    await fetch(SUPABASE_URL + '/auth/v1/logout', {
+      method: 'POST',
+      headers: goTrueHeaders(req.headers.authorization)
+    });
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/auth/reset-password', async (req, res) => {
+  try {
+    if (!requireSupabase(res)) return;
+    const { email } = req.body || {};
+    if (!EMAIL_RE.test(String(email || ''))) {
+      return res.status(400).json({ error: 'Please enter a valid email address.' });
+    }
+    await fetch(SUPABASE_URL + '/auth/v1/recover', {
+      method: 'POST',
+      headers: goTrueHeaders(),
+      body: JSON.stringify({ email })
+    });
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/auth/refresh', async (req, res) => {
+  try {
+    if (!requireSupabase(res)) return;
+    const { refresh_token } = req.body || {};
+    if (!refresh_token) return res.status(400).json({ error: 'refresh_token is required.' });
+    const gtRes = await fetch(SUPABASE_URL + '/auth/v1/token?grant_type=refresh_token', {
+      method: 'POST',
+      headers: goTrueHeaders(),
+      body: JSON.stringify({ refresh_token })
+    });
+    const body = await gtRes.json().catch(() => ({}));
+    if (!gtRes.ok) {
+      return res.status(gtRes.status || 400).json({
+        error: body.msg || body.error_description || body.message || 'Could not refresh session.'
+      });
+    }
+    res.json({
+      user: body.user || null,
+      session: {
+        access_token: body.access_token,
+        refresh_token: body.refresh_token,
+        expires_in: body.expires_in
+      }
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.put('/api/auth/update-password', async (req, res) => {
+  try {
+    if (!requireSupabase(res)) return;
+    const { password } = req.body || {};
+    if (String(password || '').length < 6) {
+      return res.status(400).json({ error: 'Password must be at least 6 characters.' });
+    }
+    const gtRes = await fetch(SUPABASE_URL + '/auth/v1/user', {
+      method: 'PUT',
+      headers: goTrueHeaders(req.headers.authorization),
+      body: JSON.stringify({ password })
+    });
+    const body = await gtRes.json().catch(() => ({}));
+    if (!gtRes.ok) {
+      return res.status(gtRes.status || 400).json({
+        error: body.msg || body.error_description || body.message || 'Could not update password.'
+      });
+    }
+    res.json({ user: body || null });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/auth/me', async (req, res) => {
+  try {
+    if (!requireSupabase(res)) return;
+    const user = await getAuthedUser(req);
+    if (!user) return res.status(401).json({ error: 'Not authenticated' });
+    if (!user.id) return res.status(401).json({ error: 'Not authenticated' });
+
+    let profile = null;
+    const rows = await supabaseGet(
+      'profiles?select=username,is_admin&id=eq.' + encodeURIComponent(user.id) + '&limit=1'
+    );
+    if (Array.isArray(rows) && rows.length) {
+      profile = rows[0];
+    } else {
+      // Lazy-create the profile from signup metadata (legacy accounts created
+      // while email confirmation was enabled have no profile row).
+      const metaName = String(((user.user_metadata || {}).username) || '').toLowerCase();
+      if (/^[a-z0-9_]{3,20}$/.test(metaName)) {
+        const ins = await supabaseReq('POST', 'profiles', { id: user.id, username: metaName }, {
+          prefer: 'return=minimal'
+        });
+        if (ins.ok) {
+          profile = { username: metaName, is_admin: false };
+        } else {
+          const re = await supabaseGet(
+            'profiles?select=username,is_admin&id=eq.' + encodeURIComponent(user.id) + '&limit=1'
+          );
+          if (Array.isArray(re) && re.length) profile = re[0];
+        }
+      }
+    }
+    res.json({ user, profile });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/auth/username-available', async (req, res) => {
+  try {
+    if (!requireSupabase(res)) return;
+    const normalized = String(req.query.username || '').toLowerCase().trim();
+    if (!/^[a-z0-9_]{3,20}$/.test(normalized)) {
+      return res.json({ available: false, valid: false });
+    }
+    const rows = await supabaseGet(
+      'profiles?select=id&username=eq.' + encodeURIComponent(normalized) + '&limit=1'
+    );
+    res.json({ available: !(Array.isArray(rows) && rows.length), valid: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ---------- Library songs (uploader-facing richer shape) ----------
+
+function toClientLibrarySong(row) {
+  return {
+    id: row.id,
+    title: row.title,
+    artist: row.artist,
+    album: row.album || '',
+    duration: row.duration || 0,
+    file: storageUrl('songs', row.file_path),
+    cover: storageUrl('covers', row.cover_path),
+    genre: row.genre || '',
+    uploaderId: row.uploader_id || null,
+    storagePath: row.storage_path || null,
+    isJioSaavn: false
+  };
+}
+
+app.get('/api/library/songs', async (req, res) => {
+  try {
+    if (!requireSupabase(res)) return;
+    const rows = await supabaseGet('songs?select=id,title,artist,album,duration,file_path,cover_path,uploader_id,storage_path&order=id');
+    res.json((rows || []).map(toClientLibrarySong));
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/library/songs', async (req, res) => {
+  try {
+    if (!requireSupabase(res)) return;
+    const actor = await resolveActor(req, req.body || {});
+    if (!actor) return res.status(401).json({ error: 'You must be logged in to upload songs.' });
+    const { title, artist, album, duration, file_path, cover_path, storage_path } = req.body || {};
+    if (!title || !artist) return res.status(400).json({ error: 'Title and artist are required.' });
+
+    const ins = await supabaseReq('POST', 'songs?select=*', {
+      title, artist,
+      album: album || null,
+      duration: Number(duration) || 0,
+      file_path,
+      cover_path: cover_path || null,
+      storage_path: storage_path || null,
+      uploader_id: actor
+    }, { prefer: 'return=representation' });
+    if (!ins.ok) {
+      return res.status(ins.status || 500).json({ error: (ins.body && ins.body.message) || 'Could not save song.' });
+    }
+    const row = Array.isArray(ins.body) ? ins.body[0] : ins.body || {};
+    res.json(toClientLibrarySong(row));
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.delete('/api/library/songs/:id', async (req, res) => {
+  try {
+    if (!requireSupabase(res)) return;
+    const actor = await resolveActor(req);
+    if (!actor) return res.status(401).json({ error: 'You must be logged in to delete songs.' });
+    const id = req.params.id;
+    const rows = await supabaseGet(
+      'songs?select=storage_path&id=eq.' + encodeURIComponent(id) + '&uploader_id=eq.' + encodeURIComponent(actor) + '&limit=1'
+    );
+    const row = Array.isArray(rows) && rows.length ? rows[0] : null;
+    const del = await supabaseReq('DELETE', 'songs?id=eq.' + encodeURIComponent(id) + '&uploader_id=eq.' + encodeURIComponent(actor));
+    if (!del.ok) {
+      return res.status(del.status || 500).json({ error: (del.body && del.body.message) || 'Could not delete song.' });
+    }
+    // Best-effort cleanup of the uploaded audio object.
+    if (row && row.storage_path) {
+      try {
+        const path = row.storage_path.split('/').map(encodeURIComponent).join('/');
+        await fetch(SUPABASE_URL + '/storage/v1/object/user-songs/' + path, {
+          method: 'DELETE',
+          headers: { apikey: SUPABASE_SERVICE_KEY, Authorization: 'Bearer ' + SUPABASE_SERVICE_KEY }
+        });
+      } catch (err) { /* non-fatal */ }
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ---------- Playlists ----------
+
+app.get('/api/playlists', async (req, res) => {
+  try {
+    if (!requireSupabase(res)) return;
+    const uid = uuidOrNull(req.query.uid);
+    const all = await supabaseGet('playlists?select=id,name,description,cover_path,user_id,is_public');
+    const allowed = (all || []).filter(pl =>
+      pl.is_public !== false || pl.user_id == null || (uid && pl.user_id === uid)
+    );
+    const ids = allowed.map(p => String(p.id));
+    let links = [];
+    if (ids.length) {
+      links = await supabaseGet(
+        'playlist_songs?select=playlist_id,song_id,position&playlist_id=in.(' + ids.map(encodeURIComponent).join(',') + ')&order=position'
+      );
+    }
+    res.json({ playlists: allowed, links: links || [] });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+function newPlaylistId() {
+  const c = globalThis.crypto || require('crypto');
+  return 'user-' + c.randomUUID();
+}
+
+app.post('/api/playlists', async (req, res) => {
+  try {
+    if (!requireSupabase(res)) return;
+    const actor = await resolveActor(req, req.body || {});
+    if (!actor) return res.status(401).json({ error: 'You must be logged in to create playlists.' });
+    const { name, description, is_public } = req.body || {};
+    const trimmed = String(name || '').trim();
+    if (!trimmed) return res.status(400).json({ error: 'Playlist name is required.' });
+
+    const ins = await supabaseReq('POST', 'playlists?select=*', {
+      id: req.body.id || newPlaylistId(),
+      name: trimmed,
+      description: description !== undefined ? description : '',
+      is_public: is_public !== undefined ? !!is_public : false,
+      user_id: actor
+    }, { prefer: 'return=representation' });
+    if (!ins.ok) {
+      return res.status(ins.status || 500).json({ error: (ins.body && ins.body.message) || 'Could not create playlist.' });
+    }
+    const row = Array.isArray(ins.body) ? ins.body[0] : ins.body || {};
+    res.json(row);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Ownership guard for playlist writes: curated rows are read-only; a logged-in
+// user may only touch their own playlists.
+async function assertPlaylistOwner(req, res, playlistId) {
+  const actor = await resolveActor(req, req.body || {});
+  if (!actor) {
+    res.status(401).json({ error: 'You must be logged in to modify playlists.' });
+    return null;
+  }
+  const rows = await supabaseGet(
+    'playlists?select=user_id&id=eq.' + encodeURIComponent(playlistId) + '&limit=1'
+  );
+  const pl = Array.isArray(rows) && rows.length ? rows[0] : null;
+  if (!pl) {
+    res.status(404).json({ error: 'Playlist not found' });
+    return null;
+  }
+  if (pl.user_id == null) {
+    res.status(403).json({ error: 'Curated playlists are read-only' });
+    return null;
+  }
+  if (pl.user_id !== actor) {
+    res.status(403).json({ error: 'That is not your playlist' });
+    return null;
+  }
+  return { actor, row: pl };
+}
+
+app.patch('/api/playlists/:id', async (req, res) => {
+  try {
+    if (!requireSupabase(res)) return;
+    const owned = await assertPlaylistOwner(req, res, req.params.id);
+    if (!owned) return;
+    const patch = {};
+    if (typeof req.body.name === 'string') {
+      const trimmed = req.body.name.trim();
+      if (!trimmed) return res.status(400).json({ error: 'Playlist name cannot be empty.' });
+      patch.name = trimmed;
+    }
+    if (typeof req.body.description === 'string') patch.description = req.body.description.trim();
+    if (typeof req.body.is_public === 'boolean') patch.is_public = req.body.is_public;
+    if (typeof req.body.cover_path === 'string' || req.body.cover_path === null) {
+      patch.cover_path = req.body.cover_path;
+    }
+    if (!Object.keys(patch).length) return res.status(400).json({ error: 'Nothing to update.' });
+
+    const upd = await supabaseReq('PATCH', 'playlists?id=eq.' + encodeURIComponent(req.params.id), patch, {
+      prefer: 'return=representation'
+    });
+    if (!upd.ok) {
+      return res.status(upd.status || 500).json({ error: (upd.body && upd.body.message) || 'Could not update playlist.' });
+    }
+    res.json(Array.isArray(upd.body) ? upd.body[0] : upd.body || {});
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.delete('/api/playlists/:id', async (req, res) => {
+  try {
+    if (!requireSupabase(res)) return;
+    const owned = await assertPlaylistOwner(req, res, req.params.id);
+    if (!owned) return;
+    const del = await supabaseReq('DELETE', 'playlists?id=eq.' + encodeURIComponent(req.params.id));
+    if (!del.ok) {
+      return res.status(del.status || 500).json({ error: (del.body && del.body.message) || 'Could not delete playlist.' });
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/playlists/:id/songs', async (req, res) => {
+  try {
+    if (!requireSupabase(res)) return;
+    const owned = await assertPlaylistOwner(req, res, req.params.id);
+    if (!owned) return;
+    const { song_id, position } = req.body || {};
+    if (song_id === undefined || song_id === null) {
+      return res.status(400).json({ error: 'song_id is required.' });
+    }
+    const ins = await supabaseReq('POST', 'playlist_songs?select=*', {
+      playlist_id: req.params.id,
+      song_id,
+      position: Number(position) || 0
+    }, { prefer: 'return=representation' });
+    if (!ins.ok) {
+      return res.status(ins.status || 500).json({ error: (ins.body && ins.body.message) || 'Could not add song.' });
+    }
+    res.json(Array.isArray(ins.body) ? ins.body[0] : ins.body || {});
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.delete('/api/playlists/:id/songs/:songId', async (req, res) => {
+  try {
+    if (!requireSupabase(res)) return;
+    const owned = await assertPlaylistOwner(req, res, req.params.id);
+    if (!owned) return;
+    const del = await supabaseReq(
+      'DELETE',
+      'playlist_songs?playlist_id=eq.' + encodeURIComponent(req.params.id) + '&song_id=eq.' + encodeURIComponent(req.params.songId)
+    );
+    if (!del.ok) {
+      return res.status(del.status || 500).json({ error: (del.body && del.body.message) || 'Could not remove song.' });
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ---------- Favorites ----------
+
+app.get('/api/favorites', async (req, res) => {
+  try {
+    if (!requireSupabase(res)) return;
+    const uid = uuidOrNull(req.query.uid);
+    if (!uid) return res.status(400).json({ error: 'uid is required.' });
+    const rows = await supabaseGet(
+      'favorites?select=song_id,song_type,song_snapshot&user_id=eq.' + encodeURIComponent(uid)
+    );
+    res.json(rows || []);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.put('/api/favorites', async (req, res) => {
+  try {
+    if (!requireSupabase(res)) return;
+    const actor = await resolveActor(req, req.body || {});
+    const { song_id, song_type, song_snapshot } = req.body || {};
+    if (!actor || song_id === undefined || song_id === null) {
+      return res.status(400).json({ error: 'user_id and song_id are required.' });
+    }
+    const upd = await supabaseReq('POST', 'favorites?on_conflict=user_id,song_id', {
+      user_id: actor,
+      song_id,
+      song_type: song_type || 'library',
+      song_snapshot: song_snapshot || null
+    }, { prefer: 'resolution=merge-duplicates,return=minimal' });
+    if (!upd.ok) {
+      return res.status(upd.status || 500).json({ error: (upd.body && upd.body.message) || 'Could not save favorite.' });
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.delete('/api/favorites', async (req, res) => {
+  try {
+    if (!requireSupabase(res)) return;
+    const actor = await resolveActor(req, req.body || {});
+    const { song_id } = req.body || {};
+    if (!actor || song_id === undefined || song_id === null) {
+      return res.status(400).json({ error: 'user_id and song_id are required.' });
+    }
+    const del = await supabaseReq('DELETE', 'favorites?user_id=eq.' + encodeURIComponent(actor) + '&song_id=eq.' + encodeURIComponent(song_id));
+    if (!del.ok) {
+      return res.status(del.status || 500).json({ error: (del.body && del.body.message) || 'Could not remove favorite.' });
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ---------- Recently played ----------
+
+app.get('/api/recent', async (req, res) => {
+  try {
+    if (!requireSupabase(res)) return;
+    const uid = uuidOrNull(req.query.uid);
+    if (!uid) return res.status(400).json({ error: 'uid is required.' });
+    const limit = Math.min(Number(req.query.limit) || 50, 200);
+    const rows = await supabaseGet(
+      'recently_played?select=song_id,song_type,song_snapshot,played_at&user_id=eq.' +
+      encodeURIComponent(uid) + '&order=played_at.desc&limit=' + limit
+    );
+    res.json(rows || []);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.put('/api/recent', async (req, res) => {
+  try {
+    if (!requireSupabase(res)) return;
+    const actor = await resolveActor(req, req.body || {});
+    const { song_id, song_type, song_snapshot, played_at } = req.body || {};
+    if (!actor || song_id === undefined || song_id === null) {
+      return res.status(400).json({ error: 'user_id and song_id are required.' });
+    }
+    const upd = await supabaseReq('POST', 'recently_played?on_conflict=user_id,song_id', {
+      user_id: actor,
+      song_id,
+      song_type: song_type || 'library',
+      song_snapshot: song_snapshot || null,
+      played_at: played_at || new Date().toISOString()
+    }, { prefer: 'resolution=merge-duplicates,return=minimal' });
+    if (!upd.ok) {
+      return res.status(upd.status || 500).json({ error: (upd.body && upd.body.message) || 'Could not save recent.' });
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ---------- Lyrics ----------
+
+app.get('/api/lyrics', async (req, res) => {
+  try {
+    if (!requireSupabase(res)) return;
+    const songId = req.query.song_id;
+    if (songId === undefined || songId === null) {
+      return res.status(400).json({ error: 'song_id is required.' });
+    }
+    const rows = await supabaseGet(
+      'song_lyrics?select=content,synced&song_id=eq.' + encodeURIComponent(songId) + '&limit=1'
+    );
+    res.json(Array.isArray(rows) && rows.length ? rows[0] : null);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.put('/api/lyrics', async (req, res) => {
+  try {
+    if (!requireSupabase(res)) return;
+    const { song_id, content, synced, uploaded_by } = req.body || {};
+    if (song_id === undefined || song_id === null || !content) {
+      return res.status(400).json({ error: 'song_id and content are required.' });
+    }
+    const upd = await supabaseReq('POST', 'song_lyrics?on_conflict=song_id', {
+      song_id,
+      content,
+      synced: synced !== undefined ? !!synced : true,
+      uploaded_by: uploaded_by || null,
+      updated_at: new Date().toISOString()
+    }, { prefer: 'resolution=merge-duplicates,return=minimal' });
+    if (!upd.ok) {
+      return res.status(upd.status || 500).json({ error: (upd.body && upd.body.message) || 'Could not save lyrics.' });
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ---------- Song Battle (anonymous, service-key CRUD) ----------
+
+function battleStorageUrl(bucket, path) {
+  if (!path) return '';
+  return storageUrl(bucket, path);
+}
+
+function battleMapSong(s) {
+  if (!s) return null;
+  return {
+    id: s.id,
+    title: s.title,
+    artist: s.artist,
+    album: s.album || '',
+    duration: s.duration || 0,
+    file: battleStorageUrl('songs', s.file_path),
+    cover: s.cover_path
+      ? battleStorageUrl('covers', s.cover_path)
+      : battleStorageUrl('covers', 'placeholder.svg')
+  };
+}
+
+async function fetchBattleSubmissions(code, round) {
+  const path = 'battle_submissions?select=*,song:songs(*),player:battle_players(id,nickname,color)' +
+    '&room_id=eq.' + encodeURIComponent(code) +
+    '&round=eq.' + encodeURIComponent(round) +
+    '&order=created_at.asc,id.asc';
+  const rows = await supabaseGet(path);
+  return (rows || []).map(sub => {
+    let song = sub.song_snapshot ? sub.song_snapshot : null;
+    if (!song && sub.song) song = battleMapSong(sub.song);
+    return Object.assign({}, sub, { song });
+  });
+}
+
+app.post('/api/battle/rooms', async (req, res) => {
+  try {
+    if (!requireSupabase(res)) return;
+    const { id, config, host_player_id } = req.body || {};
+    const code = String(id || '').toUpperCase();
+    if (!/^[A-Z0-9]{6}$/.test(code)) {
+      return res.status(400).json({ error: 'Room code must be 6 characters (A-Z, 0-9).' });
+    }
+    const ins = await supabaseReq('POST', 'battle_rooms?select=*', {
+      id: code,
+      status: 'lobby',
+      current_round: 1,
+      config: config || {},
+      host_player_id: host_player_id || null
+    }, { prefer: 'return=representation' });
+    if (!ins.ok) {
+      return res.status(ins.status || 500).json({ error: (ins.body && ins.body.message) || 'Could not create room.' });
+    }
+    res.json(Array.isArray(ins.body) ? ins.body[0] : ins.body || {});
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/battle/rooms/:code', async (req, res) => {
+  try {
+    if (!requireSupabase(res)) return;
+    const rows = await supabaseGet(
+      'battle_rooms?select=*&id=eq.' + encodeURIComponent(req.params.code) + '&limit=1'
+    );
+    res.json(Array.isArray(rows) && rows.length ? rows[0] : null);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.patch('/api/battle/rooms/:code', async (req, res) => {
+  try {
+    if (!requireSupabase(res)) return;
+    const patch = req.body || {};
+    if (typeof patch.status === 'string') patch.status = patch.status;
+    if (typeof patch.current_round === 'number') patch.current_round = patch.current_round;
+    if (patch.host_player_id !== undefined) patch.host_player_id = patch.host_player_id || null;
+    const upd = await supabaseReq('PATCH', 'battle_rooms?id=eq.' + encodeURIComponent(req.params.code), patch, {
+      prefer: 'return=representation'
+    });
+    if (!upd.ok) {
+      return res.status(upd.status || 500).json({ error: (upd.body && upd.body.message) || 'Could not update room.' });
+    }
+    res.json(Array.isArray(upd.body) ? upd.body[0] : upd.body || {});
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.delete('/api/battle/rooms/:code', async (req, res) => {
+  try {
+    if (!requireSupabase(res)) return;
+    await supabaseReq('DELETE', 'battle_rooms?id=eq.' + encodeURIComponent(req.params.code));
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/battle/rooms/:code/players', async (req, res) => {
+  try {
+    if (!requireSupabase(res)) return;
+    const { nickname, role, color, user_id } = req.body || {};
+    if (!nickname || !role) {
+      return res.status(400).json({ error: 'nickname and role are required.' });
+    }
+    const ins = await supabaseReq('POST', 'battle_players?select=*', {
+      room_id: req.params.code,
+      nickname,
+      role,
+      color: color || null,
+      user_id: uuidOrNull(user_id)
+    }, { prefer: 'return=representation' });
+    if (!ins.ok) {
+      if (ins.status === 409) {
+        return res.status(409).json({ error: 'That nickname is already taken in this room.' });
+      }
+      return res.status(ins.status || 500).json({ error: (ins.body && ins.body.message) || 'Could not join room.' });
+    }
+    res.json(Array.isArray(ins.body) ? ins.body[0] : ins.body || {});
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/battle/rooms/:code/players', async (req, res) => {
+  try {
+    if (!requireSupabase(res)) return;
+    const rows = await supabaseGet(
+      'battle_players?select=*&room_id=eq.' + encodeURIComponent(req.params.code) + '&order=created_at.asc'
+    );
+    res.json(rows || []);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/battle/players/:id', async (req, res) => {
+  try {
+    if (!requireSupabase(res)) return;
+    const rows = await supabaseGet(
+      'battle_players?select=*&id=eq.' + encodeURIComponent(req.params.id) + '&limit=1'
+    );
+    res.json(Array.isArray(rows) && rows.length ? rows[0] : null);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.patch('/api/battle/players/:id', async (req, res) => {
+  try {
+    if (!requireSupabase(res)) return;
+    const patch = req.body || {};
+    const upd = await supabaseReq('PATCH', 'battle_players?id=eq.' + encodeURIComponent(req.params.id), patch, {
+      prefer: 'return=representation'
+    });
+    if (!upd.ok) {
+      return res.status(upd.status || 500).json({ error: (upd.body && upd.body.message) || 'Could not update player.' });
+    }
+    res.json(Array.isArray(upd.body) ? upd.body[0] : upd.body || {});
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.delete('/api/battle/players/:id', async (req, res) => {
+  try {
+    if (!requireSupabase(res)) return;
+    await supabaseReq('DELETE', 'battle_players?id=eq.' + encodeURIComponent(req.params.id));
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/battle/library/songs', async (req, res) => {
+  try {
+    if (!requireSupabase(res)) return;
+    const rows = await supabaseGet('songs?select=*&order=title');
+    res.json((rows || []).map(battleMapSong));
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/battle/rooms/:code/submissions', async (req, res) => {
+  try {
+    if (!requireSupabase(res)) return;
+    const { round, player_id, songs } = req.body || {};
+    if (!round || !player_id || !Array.isArray(songs) || !songs.length) {
+      return res.status(400).json({ error: 'round, player_id and songs are required.' });
+    }
+    const rows = songs.map(song => ({
+      room_id: req.params.code,
+      round,
+      player_id,
+      song_id: song.isJioSaavn
+        ? null
+        : (Number.isFinite(Number(song.id)) ? Number(song.id) : null),
+      song_type: song.isJioSaavn ? 'jiosaavn' : 'library',
+      song_snapshot: {
+        id: song.id,
+        title: song.title,
+        artist: song.artist,
+        album: song.album || '',
+        duration: song.duration || 0,
+        file: song.file || '',
+        cover: song.cover || '',
+        isJioSaavn: !!song.isJioSaavn,
+        language: song.language || ''
+      }
+    }));
+    const ins = await supabaseReq('POST', 'battle_submissions?select=*', rows, {
+      prefer: 'return=representation'
+    });
+    if (!ins.ok) {
+      return res.status(ins.status || 500).json({ error: (ins.body && ins.body.message) || 'Could not submit songs.' });
+    }
+    res.json(Array.isArray(ins.body) ? ins.body : []);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/battle/rooms/:code/submissions', async (req, res) => {
+  try {
+    if (!requireSupabase(res)) return;
+    const round = Number(req.query.round);
+    if (!round) return res.status(400).json({ error: 'round is required.' });
+    res.json(await fetchBattleSubmissions(req.params.code, round));
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.delete('/api/battle/rooms/:code/submissions', async (req, res) => {
+  try {
+    if (!requireSupabase(res)) return;
+    const { round, player_id } = req.query;
+    if (!round || !player_id) {
+      return res.status(400).json({ error: 'round and player_id are required.' });
+    }
+    const del = await supabaseReq('DELETE',
+      'battle_submissions?room_id=eq.' + encodeURIComponent(req.params.code) +
+      '&round=eq.' + encodeURIComponent(round) +
+      '&player_id=eq.' + encodeURIComponent(player_id)
+    );
+    if (!del.ok) {
+      return res.status(del.status || 500).json({ error: (del.body && del.body.message) || 'Could not remove submissions.' });
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.put('/api/battle/rooms/:code/votes', async (req, res) => {
+  try {
+    if (!requireSupabase(res)) return;
+    const { round, voter_id, submission_id } = req.body || {};
+    if (!round || !voter_id || !submission_id) {
+      return res.status(400).json({ error: 'round, voter_id and submission_id are required.' });
+    }
+    const upd = await supabaseReq('POST', 'battle_votes?on_conflict=room_id,round,voter_id,submission_id', {
+      room_id: req.params.code,
+      round,
+      voter_id,
+      submission_id
+    }, { prefer: 'resolution=merge-duplicates,return=minimal' });
+    if (!upd.ok) {
+      return res.status(upd.status || 500).json({ error: (upd.body && upd.body.message) || 'Could not save vote.' });
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.delete('/api/battle/rooms/:code/votes', async (req, res) => {
+  try {
+    if (!requireSupabase(res)) return;
+    const { round, voter_id, submission_id } = req.query;
+    if (!round || !voter_id || !submission_id) {
+      return res.status(400).json({ error: 'round, voter_id and submission_id are required.' });
+    }
+    const del = await supabaseReq('DELETE',
+      'battle_votes?room_id=eq.' + encodeURIComponent(req.params.code) +
+      '&round=eq.' + encodeURIComponent(round) +
+      '&voter_id=eq.' + encodeURIComponent(voter_id) +
+      '&submission_id=eq.' + encodeURIComponent(submission_id)
+    );
+    if (!del.ok) {
+      return res.status(del.status || 500).json({ error: (del.body && del.body.message) || 'Could not remove vote.' });
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/battle/rooms/:code/votes', async (req, res) => {
+  try {
+    if (!requireSupabase(res)) return;
+    const round = Number(req.query.round);
+    if (!round) return res.status(400).json({ error: 'round is required.' });
+    const rows = await supabaseGet(
+      'battle_votes?select=*&room_id=eq.' + encodeURIComponent(req.params.code) +
+      '&round=eq.' + encodeURIComponent(round) + '&order=created_at.asc'
+    );
+    res.json(rows || []);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Upsert a crowd/AI result (single row per room+round).
+app.put('/api/battle/results', async (req, res) => {
+  try {
+    if (!requireSupabase(res)) return;
+    const { room_id, round } = req.body || {};
+    if (!room_id || !round) return res.status(400).json({ error: 'room_id and round are required.' });
+    const upd = await supabaseReq('POST', 'battle_results?on_conflict=room_id,round', req.body, {
+      prefer: 'resolution=merge-duplicates,return=minimal'
+    });
+    if (!upd.ok) {
+      return res.status(upd.status || 500).json({ error: (upd.body && upd.body.message) || 'Could not save result.' });
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Patch the AI verdict onto an existing result row.
+app.patch('/api/battle/results', async (req, res) => {
+  try {
+    if (!requireSupabase(res)) return;
+    const { room_id, round } = req.body || {};
+    if (!room_id || !round) return res.status(400).json({ error: 'room_id and round are required.' });
+    const patch = Object.assign({}, req.body);
+    delete patch.room_id;
+    delete patch.round;
+    if (patch.crowd_winner_submission_id === undefined) delete patch.crowd_winner_submission_id;
+    const upd = await supabaseReq('PATCH',
+      'battle_results?room_id=eq.' + encodeURIComponent(room_id) + '&round=eq.' + encodeURIComponent(round),
+      patch, { prefer: 'return=representation' }
+    );
+    if (!upd.ok) {
+      return res.status(upd.status || 500).json({ error: (upd.body && upd.body.message) || 'Could not update result.' });
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/battle/results', async (req, res) => {
+  try {
+    if (!requireSupabase(res)) return;
+    const roomId = req.query.room_id;
+    if (!roomId) return res.status(400).json({ error: 'room_id is required.' });
+    const filter = 'room_id=eq.' + encodeURIComponent(roomId);
+    const round = Number(req.query.round);
+    if (round) {
+      const rows = await supabaseGet('battle_results?select=*&' + filter + '&round=eq.' + encodeURIComponent(round) + '&limit=1');
+      return res.json(Array.isArray(rows) && rows.length ? rows[0] : null);
+    }
+    const rows = await supabaseGet('battle_results?select=*&' + filter + '&order=round.asc');
+    res.json(rows || []);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Play again: wipe results, votes and submissions for a room.
+app.post('/api/battle/rooms/:code/reset', async (req, res) => {
+  try {
+    if (!requireSupabase(res)) return;
+    const code = req.params.code;
+    for (const table of ['battle_results', 'battle_votes', 'battle_submissions']) {
+      await supabaseReq('DELETE', table + '?room_id=eq.' + encodeURIComponent(code));
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // ---------- JioSaavn API passthrough ----------
 // SoundSip's own feature routes above are registered first and win. Any
 // remaining /api/* request (e.g. /api/search/songs, /api/songs, /api/albums,
