@@ -27,6 +27,7 @@ const PORT = process.env.PORT || 8080;
 // ---------- Config ----------
 const OPENROUTER_API_KEY = process.env.OPENROUTER_API_KEY || '';
 const OPENROUTER_MODEL = process.env.OPENROUTER_MODEL || 'openai/gpt-4o-mini';
+const OPENROUTER_FALLBACK_MODEL = process.env.OPENROUTER_FALLBACK_MODEL || 'openai/gpt-3.5-turbo';
 const OPENROUTER_URL = 'https://openrouter.ai/api/v1/chat/completions';
 
 // Push fan-out (prd §3.11). The Android app posts "a player joined this room",
@@ -115,8 +116,15 @@ app.post('/api/battle/judge', async (req, res) => {
     }
 
     let verdict = null;
-    const attempts = 2;
+    const models = [OPENROUTER_MODEL, OPENROUTER_FALLBACK_MODEL].filter(Boolean);
+    const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+    // Retry / fallback plan: back off on 429 rate limits (honoring Retry-After),
+    // then switch to the fallback model so one throttled provider can't block a round.
+    const attempts = 4;
     for (let attempt = 0; attempt < attempts && !verdict; attempt++) {
+      const model = models[Math.min(attempt, models.length - 1)];
+
       const aiRes = await fetch(OPENROUTER_URL, {
         method: 'POST',
         headers: {
@@ -126,7 +134,7 @@ app.post('/api/battle/judge', async (req, res) => {
           'X-Title': 'SoundSip Song Battle'
         },
         body: JSON.stringify({
-          model: OPENROUTER_MODEL,
+          model,
           response_format: { type: 'json_object' },
           messages: [
             { role: 'system', content: 'You are a music critic. Respond with ONLY valid JSON, never markdown or extra prose.' },
@@ -136,6 +144,13 @@ app.post('/api/battle/judge', async (req, res) => {
           max_tokens: 800
         })
       });
+
+      if (aiRes.status === 429 && attempt < attempts - 1) {
+        const retryAfter = parseInt(String(aiRes.headers.get('retry-after') || ''), 10);
+        const waitMs = retryAfter > 0 ? retryAfter * 1000 : (attempt === 0 ? 1200 : 2500);
+        await sleep(Math.min(waitMs, 6000));
+        continue;
+      }
 
       if (!aiRes.ok) {
         if (attempt === attempts - 1) {
@@ -177,6 +192,10 @@ app.post('/api/battle/judge', async (req, res) => {
       }
 
       verdict = parsed;
+    }
+
+    if (!verdict) {
+      return res.status(502).json({ error: 'AI judge could not produce a verdict after multiple attempts' });
     }
 
     res.json(verdict);
