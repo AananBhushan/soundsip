@@ -82,11 +82,20 @@ The "winner" value MUST be one of the contestant nicknames above, spelled exactl
 
 function extractJson(text) {
   const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/);
-  const raw = fenced ? fenced[1] : text;
+  let raw = fenced ? fenced[1] : text;
   const start = raw.indexOf('{');
+  if (start === -1) throw new Error('No JSON found in AI response');
+  raw = raw.slice(start).trim();
   const end = raw.lastIndexOf('}');
-  if (start === -1 || end === -1) throw new Error('No JSON found in AI response');
-  return JSON.parse(raw.slice(start, end + 1));
+  if (end !== -1) {
+    try { return JSON.parse(raw.slice(0, end + 1)); } catch (err) { /* likely truncated */ }
+  }
+  // Truncation recovery: the model hit max_tokens mid-JSON. Close the object
+  // by dropping a trailing comma and adding closing braces up to a sane depth.
+  for (let depth = 1; depth <= 10; depth++) {
+    try { return JSON.parse(raw.replace(/,\s*$/, '') + '}'.repeat(depth)); } catch (err) { /* keep trying */ }
+  }
+  throw new Error('Could not parse AI response as JSON');
 }
 
 app.post('/api/battle/judge', async (req, res) => {
@@ -105,44 +114,69 @@ app.post('/api/battle/judge', async (req, res) => {
       }
     }
 
-    const aiRes = await fetch(OPENROUTER_URL, {
-      method: 'POST',
-      headers: {
-        'Authorization': 'Bearer ' + OPENROUTER_API_KEY,
-        'Content-Type': 'application/json',
-        'HTTP-Referer': req.headers.origin || 'https://soundsip.netlify.app',
-        'X-Title': 'SoundSip Song Battle'
-      },
-      body: JSON.stringify({
-        model: OPENROUTER_MODEL,
-        messages: [
-          { role: 'system', content: 'You are a music critic. Always respond with only valid JSON.' },
-          { role: 'user', content: buildJudgePrompt(entries) }
-        ],
-        temperature: 0.7,
-        max_tokens: 600
-      })
-    });
+    let verdict = null;
+    const attempts = 2;
+    for (let attempt = 0; attempt < attempts && !verdict; attempt++) {
+      const aiRes = await fetch(OPENROUTER_URL, {
+        method: 'POST',
+        headers: {
+          'Authorization': 'Bearer ' + OPENROUTER_API_KEY,
+          'Content-Type': 'application/json',
+          'HTTP-Referer': req.headers.origin || 'https://soundsip.netlify.app',
+          'X-Title': 'SoundSip Song Battle'
+        },
+        body: JSON.stringify({
+          model: OPENROUTER_MODEL,
+          response_format: { type: 'json_object' },
+          messages: [
+            { role: 'system', content: 'You are a music critic. Respond with ONLY valid JSON, never markdown or extra prose.' },
+            { role: 'user', content: buildJudgePrompt(entries) }
+          ],
+          temperature: attempt === 0 ? 0.7 : 0.0,
+          max_tokens: 800
+        })
+      });
 
-    if (!aiRes.ok) {
-      const detail = await aiRes.text().catch(() => '');
-      return res.status(502).json({ error: 'OpenRouter request failed: ' + detail.slice(0, 300) });
-    }
+      if (!aiRes.ok) {
+        if (attempt === attempts - 1) {
+          const detail = await aiRes.text().catch(() => '');
+          return res.status(502).json({ error: 'OpenRouter request failed: ' + detail.slice(0, 300) });
+        }
+        continue;
+      }
 
-    const data = await aiRes.json();
-    const content = data.choices && data.choices[0] && data.choices[0].message
-      ? data.choices[0].message.content
-      : '';
+      const data = await aiRes.json();
+      const content = data.choices && data.choices[0] && data.choices[0].message
+        ? data.choices[0].message.content
+        : '';
 
-    let verdict;
-    try {
-      verdict = extractJson(content);
-    } catch (err) {
-      return res.status(502).json({ error: 'Could not parse AI response as JSON', raw: String(content).slice(0, 500) });
-    }
+      let parsed;
+      try {
+        parsed = extractJson(content);
+      } catch (err) {
+        if (attempt === attempts - 1) {
+          return res.status(502).json({ error: 'Could not parse AI response as JSON', raw: String(content).slice(0, 500) });
+        }
+        continue;
+      }
 
-    if (!verdict.winner || !Array.isArray(verdict.scores)) {
-      return res.status(502).json({ error: 'AI response missing required fields', raw: verdict });
+      if (!parsed.winner || !Array.isArray(parsed.scores)) {
+        if (attempt === attempts - 1) {
+          return res.status(502).json({ error: 'AI response missing required fields', raw: parsed });
+        }
+        continue;
+      }
+
+      // Sanitize: the winner must be one of the entered nicknames; fall back to
+      // the highest score if the model drifted.
+      const nicknames = entries.map(e => e.nickname);
+      if (!nicknames.includes(parsed.winner)) {
+        const top = (parsed.scores || []).slice()
+          .sort((a, b) => (b.score || 0) - (a.score || 0))[0];
+        if (top && nicknames.includes(top.nickname)) parsed.winner = top.nickname;
+      }
+
+      verdict = parsed;
     }
 
     res.json(verdict);
