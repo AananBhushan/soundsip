@@ -20,6 +20,8 @@ const jiosaavnAppPromise = import('./jiosaavn-bridge.mjs').then(
 // Hybrid music recommender: TF-IDF + K-Means + cosine + popularity bias.
 // Pure JS (no ML deps) so it runs on Render out of the box.
 const hybridRec = require('./hybrid-recommender');
+// Implicit-feedback ALS collaborative recommender (also pure JS / no deps).
+const collabRec = require('./collaborative-recommender');
 
 const app = express();
 const PORT = process.env.PORT || 8080;
@@ -259,7 +261,59 @@ async function supabasePost(path, body) {
 // ---------- Music recommendation helpers (Home feed + search) ----------
 
 const REC_CACHE_TTL_MS = 5 * 60 * 1000;
-const recCache = new Map(); // key: "home:<uid>" | "recs:<uid>" -> { at, payload }
+const SUGGEST_CACHE_TTL_MS = 30 * 1000;
+const COLLAB_CACHE_TTL_MS = 30 * 60 * 1000;
+
+// Small LRU with per-entry TTL. Evicts the least-recently-used entry once over
+// capacity and drops stale entries on read. Replaces the unbounded Map caches
+// so home / search state can't grow forever on a long-lived Render instance.
+class TtlLruCache {
+  constructor(max = 250) {
+    this.max = max;
+    this.map = new Map();
+    this.hits = 0;
+    this.misses = 0;
+    this.evictions = 0;
+    this.staleDrops = 0;
+  }
+  get(key) {
+    const entry = this.map.get(key);
+    if (!entry) { this.misses++; return undefined; }
+    if (Date.now() - entry.at >= entry.ttl) {
+      this.map.delete(key);
+      this.staleDrops++;
+      this.misses++;
+      return undefined;
+    }
+    // Refresh recency (LRU order = Map insertion order).
+    this.map.delete(key);
+    this.map.set(key, entry);
+    this.hits++;
+    return entry.payload;
+  }
+  set(key, payload, ttl = REC_CACHE_TTL_MS) {
+    if (this.map.has(key)) this.map.delete(key);
+    if (this.map.size >= this.max) {
+      const oldest = this.map.keys().next().value;
+      if (oldest !== undefined) { this.map.delete(oldest); this.evictions++; }
+    }
+    this.map.set(key, { at: Date.now(), ttl, payload });
+  }
+  stats() {
+    return {
+      size: this.map.size,
+      max: this.max,
+      hits: this.hits,
+      misses: this.misses,
+      evictions: this.evictions,
+      staleDrops: this.staleDrops
+    };
+  }
+}
+
+const recCache = new TtlLruCache(250);
+const suggestCache = new TtlLruCache(80);
+const collabCache = { at: 0, model: null }; // ALS model refreshed every 30 min
 const catalogCache = { at: 0, rows: null };
 
 function storageUrl(bucket, path) {
@@ -322,10 +376,9 @@ async function loadCatalog() {
   return rows;
 }
 
-// ---- Hybrid scorer (port of test.html rankRecs / recTerms) ----
-// tokens: artist (x2), title unigrams, album unigrams, genre, dur:<l|m|s>.
-// (No d:<decade> token — the songs schema has no year column yet.)
-// score = 0.65 * cosine + 0.35 * log-pop-normalized; skip seeds; ≤3 per artist.
+// ---- Search-string helpers (typo tolerance + fuzzy grouping) ----
+// Hybrid content scoring now lives in hybrid-recommender.js; this section is
+// only the substring/edit-distance machinery used by suggest + hot-searches.
 
 function artistList(song) {
   return String(song.artist || '')
@@ -334,82 +387,197 @@ function artistList(song) {
     .filter(Boolean);
 }
 
-function recTerms(song) {
-  const title = String(song.title || '');
-  const album = String(song.album || '');
-  const genre = String(song.genre || '').toLowerCase().trim();
-  const durB = !song.duration ? '' : song.duration < 150 ? 'dur:short' : song.duration < 330 ? 'dur:med' : 'dur:long';
-  const terms = [];
-  const push = (t) => {
-    const w = String(t || '').toLowerCase().trim();
-    if (w && w.length > 1) terms.push(w);
-  };
-  for (const a of artistList(song)) { push(a); push(a); }
-  for (const tok of title.split(/[^a-z0-9]+/i)) push(tok);
-  for (const tok of album.split(/[^a-z0-9]+/i)) push(tok);
-  push(genre);
-  push(durB);
-  return terms;
+// Lowercase + strip diacritics so "José" matches "jose".
+function normalizeText(str) {
+  return String(str || '')
+    .toLowerCase()
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim();
 }
 
-function recVector(it, idf) {
-  const v = new Map();
-  for (const t of recTerms(it)) v.set(t, (v.get(t) || 0) + (idf.get(t) || 0));
-  return v;
-}
-
-function vecDot(a, b) {
-  let s = 0;
-  for (const [k, w] of a) if (b.has(k)) s += w * b.get(k);
-  return s;
-}
-
-function vecNorm(v) {
-  let s = 0;
-  for (const w of v.values()) s += w * w;
-  return Math.sqrt(s) || 1;
-}
-
-function cosine(a, b) {
-  return vecDot(a, b) / (vecNorm(a) * vecNorm(b));
-}
-
-function rankRecs(pool, seeds, n) {
-  const arr = pool instanceof Map ? [...pool.values()] : pool;
-  const N = arr.length;
-  if (!N || !seeds.length) return [];
-  const df = new Map();
-  for (const s of arr) {
-    const seen = new Set();
-    for (const t of recTerms(s)) {
-      if (!seen.has(t)) { seen.add(t); df.set(t, (df.get(t) || 0) + 1); }
+function levenshtein(a, b) {
+  a = String(a || '');
+  b = String(b || '');
+  if (a === b) return 0;
+  if (!a) return b.length;
+  if (!b) return a.length;
+  if (Math.abs(a.length - b.length) > 4) return 99; // cheap gate: big edits not wanted
+  const m = a.length;
+  const n = b.length;
+  const prev = new Array(n + 1);
+  const cur = new Array(n + 1);
+  for (let j = 0; j <= n; j++) prev[j] = j;
+  for (let i = 1; i <= m; i++) {
+    cur[0] = i;
+    for (let j = 1; j <= n; j++) {
+      cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
     }
+    for (let j = 0; j <= n; j++) prev[j] = cur[j];
   }
-  const idf = new Map();
-  for (const [t, c] of df) idf.set(t, Math.log(1 + N / (1 + c)));
-  const seedVec = new Map();
-  for (const sd of seeds) for (const [k, w] of recVector(sd, idf)) seedVec.set(k, (seedVec.get(k) || 0) + w);
-  const maxPop = Math.max(1, ...arr.map((x) => Number(x.playCount) || 0));
-  const played = new Set(seeds.map((x) => String(x.id)));
-  const scored = [];
-  for (const s of arr) {
-    if (played.has(String(s.id))) continue;
-    const sim = cosine(seedVec, recVector(s, idf));
-    if (sim <= 0) continue;
-    const popN = Math.log1p(Number(s.playCount) || 0) / Math.log1p(maxPop);
-    scored.push({ song: s, sim, pop: popN, score: 0.65 * sim + 0.35 * popN });
-  }
-  scored.sort((a, b) => b.score - a.score);
-  const perArt = new Map();
+  return prev[n];
+}
+
+function trigrams(str) {
+  const s = normalizeText(str);
+  if (s.length < 3) return [s];
   const out = [];
-  for (const r of scored) {
-    const key = (artistList(r.song)[0] || '?').toLowerCase();
-    if ((perArt.get(key) || 0) >= 3) continue;
-    perArt.set(key, (perArt.get(key) || 0) + 1);
-    out.push(r);
-    if (out.length >= n) break;
-  }
+  for (let i = 0; i + 3 <= s.length; i++) out.push(s.slice(i, i + 3));
   return out;
+}
+
+function diceCoeff(a, b) {
+  const A = trigrams(a);
+  const B = trigrams(b);
+  if (!A.length || !B.length) return normalizeText(a) === normalizeText(b) ? 1 : 0;
+  const set = new Set(B);
+  let overlap = 0;
+  for (const t of A) if (set.has(t)) overlap++;
+  return (2 * overlap) / (A.length + B.length);
+}
+
+// Group near-duplicate hot searches (typos / case / accents) via trigram dice
+// >= threshold or containment, keeping the most common representative.
+function fuseHotSearches(entries, threshold = 0.6) {
+  const reps = [];
+  for (const [query, count] of entries) {
+    const a = normalizeText(query);
+    let merged = false;
+    for (const rep of reps) {
+      const b = normalizeText(rep.query);
+      if (a === b || diceCoeff(a, b) >= threshold || a.includes(b) || b.includes(a)) {
+        rep.count += count;
+        merged = true;
+        break;
+      }
+    }
+    if (!merged) reps.push({ query, count });
+  }
+  return reps.sort((x, y) => y.count - x.count);
+}
+
+// Row-level typeahead scoring (prefix > typo > substring, per field weight):
+//   title token:  prefix +3 | edit<=1 +2 | anywhere +1.5    exact field +6
+//   artist token: prefix +2 | edit<=1 +1.5 | anywhere +1    exact field +2
+//   album token:  prefix +1 | edit<=1 +0.5 | anywhere +0.5  exact field +1
+function scoreSearchRow(row, q) {
+  const norm = normalizeText(q);
+  const tokens = norm.split(/\s+/).filter((t) => t.length > 1);
+  if (!tokens.length) return 0;
+  let score = 0;
+  const hit = (field, w, exactField) => {
+    const f = normalizeText(field);
+    if (!f) return;
+    for (const tok of tokens) {
+      if (f === tok) continue; // exact whole-field handled below
+      if (f.startsWith(tok)) { score += w.prefix; continue; }
+      if (f.includes(tok)) { score += w.inclusion; continue; }
+      if (levenshtein(tok, f.slice(0, tok.length)) <= 1) { score += w.edit; continue; }
+    }
+    if (f === norm) score += exactField;
+  };
+  hit(row.title, { prefix: 3, edit: 2, inclusion: 1.5 }, 6);
+  hit(row.artist, { prefix: 2, edit: 1.5, inclusion: 1 }, 2);
+  hit(row.album, { prefix: 1, edit: 0.5, inclusion: 0.5 }, 1);
+  return score;
+}
+
+function rankStrings(values, q, n) {
+  return values
+    .map((v) => ({ v, score: scoreSearchRow({ title: v }, q) }))
+    .filter((x) => x.score > 0)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, n)
+    .map((x) => x.v);
+}
+
+// -------- Collaborative (ALS) helpers (Phase C) --------
+
+// Builds / refreshes the global implicit-ALS model from everyone's
+// recently_played (30-day) + favorites. Returns null when there isn't enough
+// signal (<50 interactions) or on any Supabase error — callers fall back to
+// hybrid/popular rails, so recs degrade gracefully instead of failing.
+async function getCollabModel() {
+  if (!SUPABASE_URL || !SUPABASE_SERVICE_KEY) return null;
+  if (collabCache.model && Date.now() - collabCache.at < COLLAB_CACHE_TTL_MS) return collabCache.model;
+  try {
+    const since = new Date(Date.now() - 30 * 86400000).toISOString();
+    const [recent, favs] = await Promise.all([
+      supabaseGet(`recently_played?select=user_id,song_id&played_at=gte.${encodeURIComponent(since)}&limit=8000`),
+      supabaseGet(`favorites?select=user_id,song_id&limit=8000`)
+    ]);
+    const interactions = [];
+    for (const r of recent) if (r.user_id && r.song_id) interactions.push({ userId: r.user_id, itemId: r.song_id, value: 1 });
+    for (const r of favs) if (r.user_id && r.song_id) interactions.push({ userId: r.user_id, itemId: r.song_id, value: 2 });
+    let model = null;
+    if (interactions.length >= 50) {
+      const t0 = Date.now();
+      const fitted = new collabRec.ImplicitRecommender({ factors: 8, iterations: 12, alpha: 40, lambda: 0.1 }).fit(interactions);
+      if (fitted.userFactors) {
+        model = fitted;
+        console.log(`[collab] ALS fit ${interactions.length} interactions -> ${fitted.usersCount} users / ${fitted.itemsCount} items in ${Date.now() - t0}ms`);
+      } else {
+        console.log(`[collab] ALS fit skipped (degenerate matrix from ${interactions.length} interactions)`);
+      }
+    } else {
+      console.log(`[collab] not enough interactions (${interactions.length}) to fit ALS model`);
+    }
+    collabCache.at = Date.now();
+    collabCache.model = model;
+    return model;
+  } catch (err) {
+    console.log('[collab] fit error: ' + err.message);
+    collabCache.at = Date.now();
+    collabCache.model = null;
+    return null;
+  }
+}
+
+// Jaccard similar-listeners rail: users who shared >=2 favorites with the
+// current user vote on what to surface next. Returns up to n library songs.
+async function getSimilarListenersRecs(uid, byId, n) {
+  if (!SUPABASE_URL || !SUPABASE_SERVICE_KEY) return [];
+  const rows = await supabaseGet(`favorites?select=user_id,song_id&limit=8000`);
+  const perUser = new Map();
+  for (const r of rows) {
+    if (!r.user_id || !r.song_id) continue;
+    if (!perUser.has(r.user_id)) perUser.set(r.user_id, []);
+    perUser.get(r.user_id).push(String(r.song_id));
+  }
+  const mine = perUser.get(uid);
+  if (!mine || mine.length < 2) return [];
+  const mySet = new Set(mine);
+  const myUnion = new Set(mine);
+  const candidates = [];
+  for (const [other, songs] of perUser) {
+    if (other === uid) continue;
+    let inter = 0;
+    for (const s of songs) if (mySet.has(s)) inter++;
+    if (inter < 2) continue;
+    const union = new Set(songs);
+    for (const s of mine) union.add(s);
+    const jac = inter / (union.size || 1);
+    if (jac >= 0.12) candidates.push({ other, jac, songs });
+  }
+  candidates.sort((a, b) => b.jac - a.jac);
+  const recs = [];
+  const seen = new Set();
+  const perArtist = new Map();
+  for (const c of candidates.slice(0, 6)) {
+    for (const id of c.songs) {
+      if (recs.length >= n) break;
+      if (mySet.has(id) || seen.has(id)) continue;
+      const row = byId.get(id);
+      if (!row) continue;
+      const aKey = String(row.artist || '?').toLowerCase();
+      if ((perArtist.get(aKey) || 0) >= 3) continue;
+      perArtist.set(aKey, (perArtist.get(aKey) || 0) + 1);
+      seen.add(id);
+      recs.push(row);
+    }
+    if (recs.length >= n) break;
+  }
+  return recs.map(toClientSong);
 }
 
 function whyTag(song, seeds) {
@@ -520,7 +688,10 @@ app.post('/api/push/join', async (req, res) => {
  * GET /api/home?uid=
  * Hybrid Home feed via service-role Supabase reads:
  *   recent  — the user's recently played songs
- *   made    — rankRecs over the catalog (seeds = last 6 plays, favorites +1 pop)
+ *   made    — hybridRec.recommend over the catalog (seeds = last 6 plays,
+ *             favorites +1 pop, novelity blend fed 100 recent ids)
+ *   listeners — ALS "other listeners also played" (Phase C)
+ *   similarListeners — Jaccard favorites-co-occurrence rail (Phase C)
  *   trending— top songs by global 7-day recently_played count (read-side pop,
  *             see supabase/migration-popularity.sql); falls back to newest.
  * Guests (no uid) get the trending rail only. Cached 5 min per user.
@@ -533,8 +704,9 @@ app.get('/api/home', async (req, res) => {
     const uid = sanitizeUid(req.query.uid);
     const cacheKey = 'home:' + (uid || 'guest');
     const hit = recCache.get(cacheKey);
-    if (hit && Date.now() - hit.at < REC_CACHE_TTL_MS) return res.json(hit.payload);
+    if (hit) return res.json(hit);
 
+    const started = Date.now();
     const catalog = await loadCatalog();
     const byId = new Map(catalog.map((s) => [String(s.id), s]));
     const newest = catalog.slice().sort((a, b) => b.id - a.id).slice(0, 12);
@@ -549,16 +721,23 @@ app.get('/api/home', async (req, res) => {
 
     const rails = [];
     let seeds = [];
+    let recentlyPlayedIds = [];
     const favSet = new Set();
 
     if (uid) {
+      // Fetch up to 100 of the user's recent plays: the first 6 (playable in
+      // the library) are "seeds", the full set feeds the hybrid novelty blend.
       const seedRows = await supabaseGet(
-        `recently_played?select=song_id&user_id=eq.${encodeURIComponent(uid)}&order=played_at.desc&limit=6`
+        `recently_played?select=song_id&user_id=eq.${encodeURIComponent(uid)}&order=played_at.desc&limit=100`
       );
       const seen = new Set();
       for (const r of seedRows) {
-        const s = byId.get(String(r.song_id));
-        if (s && !seen.has(String(s.id))) { seen.add(String(s.id)); seeds.push(s); }
+        const id = String(r.song_id);
+        if (seen.has(id)) continue;
+        seen.add(id);
+        recentlyPlayedIds.push(id);
+        const s = byId.get(id);
+        if (s && seeds.length < 6) seeds.push(s);
       }
       try {
         const favRows = await supabaseGet(`favorites?select=song_id&user_id=eq.${encodeURIComponent(uid)}`);
@@ -575,7 +754,7 @@ app.get('/api/home', async (req, res) => {
         const id = String(s.id);
         return Object.assign({}, s, { playCount: (popCounts.get(id) || 0) + (favSet.has(id) ? 1 : 0) });
       });
-      const recs = rankRecs(pool, seeds, 12);
+      const recs = hybridRec.recommend(seeds, pool, { limit: 12, recentlyPlayedIds });
       if (recs.length) {
         const names = seeds.slice(0, 3).map((x) => x.title).filter(Boolean);
         const reason = names.length
@@ -590,6 +769,23 @@ app.get('/api/home', async (req, res) => {
       }
     }
 
+    // ---- Collaborative + Jaccard rails (Phase C) ----
+    if (uid) {
+      const model = await getCollabModel();
+      if (model) {
+        const collabIds = model.userRecs(uid, 12, recentlyPlayedIds);
+        const items = collabIds
+          .map((r) => byId.get(r.id))
+          .filter(Boolean)
+          .map(toClientSong);
+        if (items.length) rails.push({ id: 'listeners', title: 'Listeners also played', items });
+      }
+      try {
+        const similar = await getSimilarListenersRecs(uid, byId, 12);
+        if (similar.length) rails.push({ id: 'similarListeners', title: 'Similar listeners', items: similar });
+      } catch (err) { /* optional rail */ }
+    }
+
     const trending = catalog
       .map((s) => ({ s, c: popCounts.get(String(s.id)) || 0 }))
       .filter((x) => x.c > 0)
@@ -599,7 +795,8 @@ app.get('/api/home', async (req, res) => {
     rails.push({ id: 'trending', title: 'Trending now', items: trending.length ? trending : newest.map(toClientSong) });
 
     const payload = { rails };
-    recCache.set(cacheKey, { at: Date.now(), payload });
+    recCache.set(cacheKey, payload);
+    res.set('x-recs-ms', String(Date.now() - started));
     res.json(payload);
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -608,55 +805,108 @@ app.get('/api/home', async (req, res) => {
 
 /**
  * GET /api/search/suggest?q=
- * Typeahead: prefix suggestions over search_history (ILIKE) + in-memory catalog
- * for songs / artists / albums.
+ * Typeahead: token-prefix/edit-tolerance row scoring over the in-memory catalog
+ * (songs / artists / albums / genres) + ranked search_history suggestions.
+ * Cached 30 s per (normalized) query so keystrokes stay cheap.
  */
 app.get('/api/search/suggest', async (req, res) => {
   try {
-    const q = String(req.query.q || '').trim().slice(0, 60);
-    if (!q) return res.json({ queries: [], songs: [], artists: [], albums: [] });
+    const raw = String(req.query.q || '').trim().slice(0, 60);
+    if (!raw) return res.json({ queries: [], songs: [], artists: [], albums: [], genres: [] });
 
-    const lower = q.toLowerCase();
+    const cacheKey = 'sug:' + normalizeText(raw);
+    const cached = suggestCache.get(cacheKey);
+    if (cached) return res.json(cached);
+
+    const norm = normalizeText(raw);
     const catalog = await loadCatalog();
-    const songs = catalog
-      .filter((s) =>
-        (s.title || '').toLowerCase().includes(lower) ||
-        (s.artist || '').toLowerCase().includes(lower) ||
-        ((s.album || '').toLowerCase().includes(lower))
-      )
-      .slice(0, 3)
-      .map(toClientSong);
-    const artists = [...new Set(catalog.map((s) => s.artist).filter(Boolean))]
-      .filter((a) => a.toLowerCase().includes(lower))
-      .slice(0, 3);
-    const albums = [...new Set(catalog.map((s) => s.album).filter(Boolean))]
-      .filter((a) => a.toLowerCase().includes(lower))
-      .slice(0, 3);
 
-    let queries = [];
+    // ---- Songs / artists / albums / genres via token scoring ----
+    const songRows = catalog
+      .map((s) => ({ s, score: scoreSearchRow(s, norm) }))
+      .filter((x) => x.score > 0)
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 6)
+      .map((x) => x.s);
+    const songs = songRows.map(toClientSong);
+
+    const artistSet = new Set();
+    const albumSet = new Set();
+    const genreCount = new Map();
+    for (const s of songRows) {
+      for (const a of artistList(s)) artistSet.add(a);
+      if (s.album) albumSet.add(s.album);
+      for (const g of String(s.genre || '').split(/[,;/\s]+/)) {
+        const v = g.trim();
+        if (v) genreCount.set(v, (genreCount.get(v) || 0) + 1);
+      }
+    }
+    const artists = rankStrings([...artistSet], norm, 4);
+    const albums = rankStrings([...albumSet], norm, 4);
+    const genres = [...genreCount.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 5)
+      .map(([g]) => g);
+
+    // ---- Query suggestions from history (prefix ILIKE + in-memory fuzzy) ----
+    let queries = new Map();
     if (SUPABASE_URL && SUPABASE_SERVICE_KEY) {
       try {
         // PostgREST: `*` is the LIKE wildcard -> prefix match.
-        queries = await supabaseGet(
-          `search_history?select=query&query=ilike.${encodeURIComponent(q)}*&limit=500`
+        const rows = await supabaseGet(
+          `search_history?select=query&query=ilike.${encodeURIComponent(raw)}*&limit=500`
         );
-      } catch (err) { /* history is optional */ }
+        for (const r of rows) {
+          const k = String(r.query || '').trim();
+          if (k) queries.set(k, (queries.get(k) || 0) + 1);
+        }
+      } catch (err) { /* history optional */ }
+      if (!queries.size) {
+        // No exact prefix matches: roll recent history and typo-match in memory.
+        try {
+          const fallback = await supabaseGet(`search_history?select=query&order=searched_at.desc&limit=2000`);
+          const m = new Map();
+          for (const r of fallback) {
+            const k = String(r.query || '').trim();
+            if (k) m.set(k, (m.get(k) || 0) + 1);
+          }
+          queries = m;
+        } catch (err) { /* ignore */ }
+      }
     }
-    const countMap = new Map();
-    for (const r of queries) {
-      const key = String(r.query || '').trim();
-      if (key) countMap.set(key, (countMap.get(key) || 0) + 1);
+    const suggestions = [];
+    for (const [key, count] of queries) {
+      const kn = normalizeText(key);
+      if (kn === norm) continue;
+      const matches = tokensMatch(kn, norm);
+      if (matches) {
+        suggestions.push({ q: key, count });
+        if (suggestions.length >= 40) break;
+      }
     }
-    const suggestions = [...countMap.entries()]
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, 5)
-      .map(([key, count]) => ({ q: key, count }));
+    suggestions.sort((a, b) => b.count - a.count);
 
-    res.json({ queries: suggestions, songs, artists, albums });
+    const payload = { queries: suggestions.slice(0, 5), songs, artists, albums, genres };
+    suggestCache.set(cacheKey, payload, SUGGEST_CACHE_TTL_MS);
+    res.json(payload);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
+
+// Does a normalized candidate ("hindi hits") match the typed tokens?
+// Any token must be a prefix of the candidate, a prefix of any candidate word,
+// contained in it, or within 1 edit of a candidate word's start.
+function tokensMatch(candidate, typed) {
+  const toks = typed.split(/\s+/).filter((t) => t.length > 1);
+  if (!toks.length) return true;
+  const words = candidate.split(/\s+/);
+  return toks.some(
+    (t) => candidate.startsWith(t) ||
+           candidate.includes(t) ||
+           words.some((w) => w.startsWith(t) || levenshtein(t, w.slice(0, t.length)) <= 1)
+  );
+}
 
 /**
  * GET /api/search/recommendations?uid=
@@ -669,7 +919,7 @@ app.get('/api/search/recommendations', async (req, res) => {
     const uid = sanitizeUid(req.query.uid);
     const cacheKey = 'recs:' + (uid || 'guest');
     const hit = recCache.get(cacheKey);
-    if (hit && Date.now() - hit.at < REC_CACHE_TTL_MS) return res.json(hit.payload);
+    if (hit) return res.json(hit);
 
     let hotSearches = [];
     if (SUPABASE_URL && SUPABASE_SERVICE_KEY) {
@@ -683,7 +933,9 @@ app.get('/api/search/recommendations', async (req, res) => {
           const k = String(r.query || '').trim();
           if (k) m.set(k, (m.get(k) || 0) + 1);
         }
-        hotSearches = [...m.entries()].sort((a, b) => b[1] - a[1]).slice(0, 6).map(([k]) => k);
+        // Fuzzy-group typos / case / accents so "arijit singh" and "airjit sing"
+        // collapse into one chip.
+        hotSearches = fuseHotSearches([...m.entries()]).slice(0, 6).map((x) => x.query);
       } catch (err) { /* history is optional */ }
     }
 
@@ -720,11 +972,29 @@ app.get('/api/search/recommendations', async (req, res) => {
     }
 
     const payload = { hotSearches, personalized };
-    recCache.set(cacheKey, { at: Date.now(), payload });
+    recCache.set(cacheKey, payload);
     res.json(payload);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
+});
+
+/**
+ * GET /api/cache/stats
+ * Introspection for the LRU caches (Phase D: eviction + hit-rate visibility).
+ */
+app.get('/api/cache/stats', (req, res) => {
+  res.json({
+    recCache: recCache.stats(),
+    suggestCache: suggestCache.stats(),
+    collab: {
+      loaded: !!collabCache.model,
+      users: collabCache.model ? collabCache.model.usersCount : 0,
+      items: collabCache.model ? collabCache.model.itemsCount : 0,
+      lastBuiltAt: collabCache.at || null,
+      ttlMs: COLLAB_CACHE_TTL_MS
+    }
+  });
 });
 
 /**
@@ -830,19 +1100,22 @@ app.get('/api/jiosaavn/home', async (req, res) => {
     const uid = sanitizeUid(req.query.uid);
     const cacheKey = 'jhome:' + (uid || 'guest');
     const hit = recCache.get(cacheKey);
-    if (hit && Date.now() - hit.at < REC_CACHE_TTL_MS) return res.json(hit.payload);
+    if (hit) return res.json(hit);
 
     const rails = [];
 
     // ---------- Gather seeds (user's JioSaavn + library plays/favorites) ----------
     const jioSeeds = [];
     const libSeeds = [];
+    let recentPlayedIds = [];
     if (uid && SUPABASE_URL && SUPABASE_SERVICE_KEY) {
       try {
         const [recentRows, favRows] = await Promise.all([
           supabaseGet(`recently_played?select=song_id&user_id=eq.${encodeURIComponent(uid)}&order=played_at.desc&limit=12`),
           supabaseGet(`favorites?select=song_id&user_id=eq.${encodeURIComponent(uid)}&limit=100`)
         ]);
+        // Full history for the hybrid novelty blend (already-played id list).
+        recentPlayedIds = recentRows.map((r) => String(r.song_id));
         const seedIds = [...new Set([
           ...recentRows.map((r) => String(r.song_id)),
           ...favRows.map((r) => String(r.song_id))
@@ -903,28 +1176,47 @@ app.get('/api/jiosaavn/home', async (req, res) => {
 
     const allSeeds = [...enrichedJioSeeds, ...enrichedLibSeeds];
 
-    // ---------- Build candidate pool from trending queries ----------
+    // ---------- Build candidate pool from dynamic (seed-driven) + trending queries ----------
+    // Dynamic queries follow the user's seed languages/genres so the pool
+    // actually matches their taste, not just a fixed playlist list.
+    const langQuery = {
+      hindi: 'hindi hits', tamil: 'tamil hits', telugu: 'telugu hits', punjabi: 'punjabi hits',
+      english: 'english hits', bengali: 'bengali hits', marathi: 'marathi hits',
+      kannada: 'kannada hits', malayalam: 'malayalam hits'
+    };
+    const genreQuery = {
+      pop: 'pop songs', rock: 'rock songs', bollywood: 'hindi hits', retro: 'retro hits',
+      'old hindi': 'retro', party: 'party', romantic: 'love songs', sad: 'sad songs'
+    };
+    const dynamicQueries = [];
+    for (const sd of allSeeds) {
+      const lang = String(sd.language || '').toLowerCase().trim();
+      const genre = String(sd.genre || '').toLowerCase().trim();
+      if (lang && langQuery[lang]) dynamicQueries.push(langQuery[lang]);
+      if (genre && genreQuery[genre]) dynamicQueries.push(genreQuery[genre]);
+    }
     const TRENDING_QUERIES = ['hindi hits', 'english hits', 'pop', 'love songs', 'party', 'punjabi', 'tamil hits', 'retro'];
+    const queriesToFetch = [...new Set([...dynamicQueries, ...TRENDING_QUERIES])].slice(0, 14);
     const seen = new Set();
     const candidatePool = [];
     try {
-      for (const q of TRENDING_QUERIES) {
-        const rows = await jiosaavnSearchSongs(q, 8);
+      for (const q of queriesToFetch) {
+        const rows = await jiosaavnSearchSongs(q, 14);
         for (const r of rows) {
           const s = jiosaavnToSong(r);
           if (!s.file || seen.has(String(s.id))) continue;
           seen.add(String(s.id));
           candidatePool.push(s);
-          if (candidatePool.length >= 60) break;
+          if (candidatePool.length >= 200) break;
         }
-        if (candidatePool.length >= 60) break;
+        if (candidatePool.length >= 200) break;
       }
     } catch (err) { /* skip */ }
 
     // ---------- Made for you (hybrid scorer) ----------
     if (allSeeds.length && candidatePool.length) {
       try {
-        const recs = hybridRec.recommend(allSeeds, candidatePool, { limit: 12 });
+        const recs = hybridRec.recommend(allSeeds, candidatePool, { limit: 12, recentlyPlayedIds: recentPlayedIds });
         if (recs.length) {
           const seedNames = allSeeds.slice(0, 3).map((x) => x.title).filter(Boolean);
           const reason = seedNames.length
@@ -944,6 +1236,38 @@ app.get('/api/jiosaavn/home', async (req, res) => {
       } catch (err) { /* skip if scoring fails */ }
     }
 
+    // ---------- "Listeners also played" (item-item ALS, Phase C) ----------
+    // Seeds the model on the user's JioSaavn plays and enriches the co-played
+    // ids back into streamable songs via the embedded JioSaavn API.
+    try {
+      const model = await getCollabModel();
+      if (model && enrichedJioSeeds.length) {
+        const seedSids = [...new Set(enrichedJioSeeds.map((s) => String(s.id)))].slice(0, 3);
+        const likeThis = [];
+        const seenLike = new Set();
+        for (const sid of seedSids) {
+          for (const r of model.itemRecs(sid, 5)) {
+            if (r.score < 0.05 || seenLike.has(r.id)) continue;
+            seenLike.add(r.id);
+            likeThis.push(r.id);
+          }
+        }
+        if (likeThis.length) {
+          const songs = [];
+          for (let i = 0; i < likeThis.length; i += 10) {
+            const chunk = likeThis.slice(i, i + 10);
+            const body = await jiosaavnRequest('/api/songs?ids=' + encodeURIComponent(chunk.join(',')));
+            const raws = (body.data && Array.isArray(body.data)) ? body.data : [];
+            for (const raw of raws) {
+              const s = jiosaavnToSong(raw);
+              if (s && s.file) songs.push(s);
+            }
+          }
+          if (songs.length) rails.push({ id: 'listeners', title: 'Listeners also played', items: songs.slice(0, 12).map(toClientHybridSong) });
+        }
+      }
+    } catch (err) { /* optional rail */ }
+
     // ---------- Trending (fallback when no personalization) ----------
     if (candidatePool.length) {
       // Trend rank: by playCount within the fetched pool
@@ -958,7 +1282,7 @@ app.get('/api/jiosaavn/home', async (req, res) => {
     if (!rails.length) throw new Error('No JioSaavn rails could be built');
 
     const payload = { rails };
-    recCache.set(cacheKey, { at: Date.now(), payload });
+    recCache.set(cacheKey, payload);
     res.json(payload);
   } catch (err) {
     res.status(500).json({ error: err.message });

@@ -18,19 +18,53 @@
 
 'use strict';
 
+// ---- deterministic PRNG (stable k-means) ----
+// FNV-1a hash + mulberry32 so the same seed/candidate set always produces the
+// same clusters (k-means was previously seeded with Math.random(), which made
+// rankings flip between requests for identical inputs).
+
+function hashString(str) {
+  let h = 2166136261;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return function () {
+    a |= 0;
+    a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
 // ---- term weights (tuned for music) ----
+// Integer occurrence counts (a weight w pushes the token w times). Weights are
+// per-field ratios; keeping them integers avoids the previous fractional-weight
+// hole where e.g. 0.8 still pushed the token exactly once.
 
 const WEIGHTS = {
-  artist:    2.5,
-  genre:     2.0,
-  language:  1.8,
-  album:     1.2,
-  title:     0.8,
-  year:      1.0,
-  duration:  0.5,
-  type:      0.6,
-  label:     0.3
+  artist:    3,   // primary taste signal
+  genre:     2,
+  language:  2,
+  album:     2,
+  title:     1,
+  year:      1,
+  duration:  1,
+  type:      1,
+  label:     1
 };
+
+// If enabled, consecutive token pairs of title/album also become tokens. This
+// lets "rolling deep" match "Rolling in the Deep" (multi-word cohesion) at a
+// discounted weight (per anthonyli358's unigram+bigram insight).
+const BIGRAMS = true;
+const BIGRAM_SCALE = 0.5;
 
 // Blend weights for the final score
 const BLEND = {
@@ -108,13 +142,25 @@ function extractTokens(song) {
   const lang = String(song.language || '').toLowerCase().trim();
   if (lang) push('lang:' + lang, WEIGHTS.language);
 
-  // Album
+  // Album unigrams + bigrams
   const albumTokens = tokenize(decodeEntities(song.album));
   for (const t of albumTokens) push(t, WEIGHTS.album);
+  if (BIGRAMS) {
+    const w = Math.round(WEIGHTS.album * BIGRAM_SCALE);
+    for (let i = 0; i < albumTokens.length - 1; i++) {
+      push(albumTokens[i] + ' ' + albumTokens[i + 1], w);
+    }
+  }
 
-  // Title unigrams
+  // Title unigrams + bigrams
   const titleTokens = tokenize(decodeEntities(song.title));
   for (const t of titleTokens) push(t, WEIGHTS.title);
+  if (BIGRAMS) {
+    const w = Math.max(1, Math.round(WEIGHTS.title * BIGRAM_SCALE));
+    for (let i = 0; i < titleTokens.length - 1; i++) {
+      push(titleTokens[i] + ' ' + titleTokens[i + 1], w);
+    }
+  }
 
   // Year / decade
   const yb = yearBucket(song.year || song.release_year);
@@ -209,18 +255,20 @@ function buildAudioVector(song, langSet, maxPop) {
   return vec;
 }
 
-function kmeans(songs, k, langSet, maxPop) {
+function kmeans(songs, k, langSet, maxPop, rng = Math.random) {
   if (songs.length <= k) return songs.map((_, i) => i).map(() => 0);
 
   const vectors = songs.map(s => buildAudioVector(s, langSet, maxPop));
   const dim = vectors[0].length;
   const n = vectors.length;
 
-  // Initialize centroids (k-means++ style simplified: spread evenly)
+  // Initialize centroids (k-means++ style simplified: spread evenly).
+  // rng defaults to Math.random but recommend() passes a deterministic
+  // mulberry32 seeded from the seed IDs so identical inputs cluster identically.
   let centroids = [];
   const indices = new Set();
   for (let i = 0; i < k; i++) {
-    let idx = Math.floor((i * n / k) + Math.floor(Math.random() * (n / k))) % n;
+    let idx = Math.floor((i * n / k) + Math.floor(rng() * (n / k))) % n;
     while (indices.has(idx)) idx = (idx + 1) % n;
     indices.add(idx);
     centroids.push([...vectors[idx]]);
@@ -266,8 +314,8 @@ function kmeans(songs, k, langSet, maxPop) {
 /**
  * @param {Object[]} seeds     - user's seed songs (already enriched)
  * @param {Object[]} candidates - pool of candidate songs (already enriched)
- * @param {Object}   opts      - { limit: 20, diversityBonus: bool }
- * @returns {Object[]} - { song, score, why } sorted desc
+ * @param {Object}   opts      - { limit, recentlyPlayedIds[], seedSalt, diversityBonus }
+ * @returns {Object[]} - { song, score, sim, pop, why } sorted desc
  */
 function recommend(seeds, candidates, opts = {}) {
   const limit = opts.limit || 20;
@@ -277,6 +325,13 @@ function recommend(seeds, candidates, opts = {}) {
   const seedIds = new Set(seeds.map(s => String(s.id)));
   const pool = candidates.filter(s => !seedIds.has(String(s.id)));
   if (!pool.length) return [];
+
+  // Deterministic RNG: same seed IDs + same pool always -> same clusters.
+  const seedKey = seeds.map(s => String(s.id)).sort().join('|') + (opts.seedSalt || '');
+  const rng = mulberry32(hashString(seedKey));
+
+  // Songs played recently are de-prioritized (novelty).
+  const recentSet = new Set((opts.recentlyPlayedIds || []).map(String));
 
   // Build IDF from seed + pool (so IDF reflects the relevant space)
   const fullCorpus = [...seeds, ...pool];
@@ -302,7 +357,7 @@ function recommend(seeds, candidates, opts = {}) {
   const allSongs = [...seeds, ...pool];
   const allLangs = [...new Set(allSongs.map(s => String(s.language || '').toLowerCase()).filter(Boolean))].slice(0, 5);
   const k = Math.min(K_MEANS_K, Math.ceil(pool.length / 5));
-  const assignments = kmeans(allSongs, k, allLangs, maxPop);
+  const assignments = kmeans(allSongs, k, allLangs, maxPop, rng);
 
   // Map seeds to their cluster(s)
   const seedClusters = new Set();
@@ -328,19 +383,17 @@ function recommend(seeds, candidates, opts = {}) {
     // Popularity (log-normalized, capped to avoid super-popular bias)
     const popN = Math.log1p(Number(s.playCount) || 0) / Math.log1p(maxPop);
 
-    // Novelty: penalize songs the user already played recently (0-1)
-    // If song was played recently by user, reduce score
-    let novelty = 1.0;
-    if (s.recentlyPlayed) novelty *= 0.3;
-
-    // Freshness: newer songs get a slight boost (per r3/r6 insight)
-    if (s.year && parseInt(s.year) >= 2024) novelty *= 1.15;
-    else if (s.year && parseInt(s.year) >= 2020) novelty *= 1.05;
+    // Novelty: already-played-recently songs get a fixed low abstain score,
+    // otherwise base 1.0 plus a freshness bump for new releases.
+    let noveltyScore = 1.0;
+    if (recentSet.has(String(s.id)) || s.recentlyPlayed) noveltyScore = 0.2;
+    else if (s.year && parseInt(s.year) >= 2024) noveltyScore = 1.15;
+    else if (s.year && parseInt(s.year) >= 2020) noveltyScore = 1.05;
 
     const contentScore = Math.min(sim, 1.0);
     const score = BLEND.content * contentScore
                 + BLEND.pop * popN
-                + BLEND.novelty * (novelty * 0.3);
+                + BLEND.novelty * noveltyScore;
 
     if (score > 0) scored.push({ song: s, score, sim: contentScore, pop: popN });
   }
