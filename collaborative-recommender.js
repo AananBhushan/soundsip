@@ -3,13 +3,16 @@
    ============================================
    Pure-JS (no ML deps) implicit-feedback ALS following
    Hu-Koren-Volinsky ("Collaborative Filtering for Implicit
-   Feedback Datasets") with a benfred/implicit-style confidence
-   function  C = 1 + alpha * |rating|.
-
-   Input : interactions [{ userId, itemId, value }]
-           (value = count / strength; 0/absent rows ignored)
-   Output: userRecs(userId)  — ranked unseen items for a user
-           itemRecs(itemId)  — "more like this" via factor cosine
+   Feedback Datasets") with:
+     - Per-(user, item) interaction aggregation & sublinear
+       log confidence: C_ui = 1 + alpha * ln(1 + strength)
+     - Frequency-scaled L2 regularization (Zhou et al. WR-ALS)
+     - Raw dot-product scoring for userRecs (preserves latent
+       preference magnitude) + L2-normalized item factors for
+       cosine-based itemRecs / multi-seed itemsLike
+     - Real-time foldInUser() using the cached Y^T Y Gram matrix
+       for cold / newly active users between batch refits
+     - Float64Array inner loops for fast execution
 
    Deterministic: factors are seeded via hashString+mulberry32, so
    identical interaction sets produce identical recommendations.
@@ -37,97 +40,162 @@ function mulberry32(seed) {
   };
 }
 
+function dotVec(a, b) {
+  let dot = 0;
+  for (let i = 0; i < a.length; i++) dot += a[i] * b[i];
+  return dot;
+}
+
 function cosineVec(a, b) {
   let dot = 0;
   let na = 0;
   let nb = 0;
   for (let i = 0; i < a.length; i++) {
-    dot += a[i] * b[i];
-    na += a[i] * a[i];
-    nb += b[i] * b[i];
+    const ai = a[i];
+    const bi = b[i];
+    dot += ai * bi;
+    na += ai * ai;
+    nb += bi * bi;
   }
-  na = Math.sqrt(na);
-  nb = Math.sqrt(nb);
-  if (!na || !nb) return 0;
-  return dot / (na * nb);
+  const denom = Math.sqrt(na) * Math.sqrt(nb);
+  return denom > 0 ? dot / denom : 0;
 }
 
-// Dense Gaussian elimination (partial pivoting). A is n x n, b is length n.
-// Returns the solution vector; mutates A and b.
+// Dense Gaussian elimination with partial pivoting on flat Float64Array matrix A (n*n) and vector b (n).
 function gaussSolve(A, b, n) {
+  const mat = A instanceof Float64Array ? new Float64Array(A) : (() => {
+    const flat = new Float64Array(n * n);
+    for (let r = 0; r < n; r++) {
+      for (let c = 0; c < n; c++) flat[r * n + c] = A[r][c];
+    }
+    return flat;
+  })();
+  const rhs = new Float64Array(b);
+
   for (let col = 0; col < n; col++) {
     let piv = col;
+    let maxVal = Math.abs(mat[col * n + col]);
     for (let r = col + 1; r < n; r++) {
-      if (Math.abs(A[r][col]) > Math.abs(A[piv][col])) piv = r;
+      const val = Math.abs(mat[r * n + col]);
+      if (val > maxVal) {
+        maxVal = val;
+        piv = r;
+      }
     }
-    if (Math.abs(A[piv][col]) < 1e-12) continue;
+    if (maxVal < 1e-12) continue;
     if (piv !== col) {
-      const t = A[col]; A[col] = A[piv]; A[piv] = t;
-      const tb = b[col]; b[col] = b[piv]; b[piv] = tb;
+      for (let c = col; c < n; c++) {
+        const idx1 = col * n + c;
+        const idx2 = piv * n + c;
+        const tmp = mat[idx1];
+        mat[idx1] = mat[idx2];
+        mat[idx2] = tmp;
+      }
+      const tb = rhs[col];
+      rhs[col] = rhs[piv];
+      rhs[piv] = tb;
     }
-    const inv = 1 / A[col][col];
+    const inv = 1 / mat[col * n + col];
     for (let r = col + 1; r < n; r++) {
-      const f = A[r][col] * inv;
+      const f = mat[r * n + col] * inv;
       if (f === 0) continue;
-      for (let c = col; c < n; c++) A[r][c] -= f * A[col][c];
-      b[r] -= f * b[col];
+      for (let c = col; c < n; c++) {
+        mat[r * n + c] -= f * mat[col * n + c];
+      }
+      rhs[r] -= f * rhs[col];
     }
   }
-  const x = new Array(n).fill(0);
+
+  const x = new Float64Array(n);
   for (let i = n - 1; i >= 0; i--) {
-    let s = b[i];
-    for (let j = i + 1; j < n; j++) s -= A[i][j] * x[j];
-    x[i] = s / (A[i][i] || 1e-12);
+    let s = rhs[i];
+    const rowOff = i * n;
+    for (let j = i + 1; j < n; j++) s -= mat[rowOff + j] * x[j];
+    x[i] = s / (mat[rowOff + i] || 1e-12);
   }
   return x;
 }
 
-// Solve for a single latent factor givn its interactions with the "other"
-// side (m), the precomputed gram matrix of the other side, and regularization.
-//   A = M'C_M M + M_M'C_MM M ... standard implicit-ALS normal equations:
-//   A = gram + lambda*I + sum_i (conf_i - 1)(m_i m_i')
-//   b = sum_i (conf_i - 1) m_i            (preference p = 1 for rated)
-function alsSolve(others, interactions, gram, f, lambda, alpha) {
-  const A = [];
-  for (let i = 0; i < f; i++) {
-    const row = new Array(f);
-    for (let j = 0; j < f; j++) row[j] = gram[i][j];
-    row[i] += lambda;
-    A.push(row);
-  }
-  const b = new Array(f).fill(0);
-  for (const it of interactions) {
-    const m = others[it.oi];
-    const cMinus1 = alpha * it.v;
-    for (let i = 0; i < f; i++) {
-      b[i] += cMinus1 * m[i];
-      const mi = m[i];
-      for (let j = 0; j < f; j++) A[i][j] += cMinus1 * mi * m[j];
-    }
-  }
-  return gaussSolve(A, b, f);
-}
-
+// Compute flat f x f Gram matrix M^T M.
 function gram(matrix, n, f) {
-  const G = [];
-  for (let i = 0; i < f; i++) G.push(new Array(f).fill(0));
+  const G = new Float64Array(f * f);
   for (let r = 0; r < n; r++) {
     const row = matrix[r];
     for (let i = 0; i < f; i++) {
       const a = row[i];
       if (a === 0) continue;
-      for (let j = 0; j < f; j++) G[i][j] += a * row[j];
+      const off = i * f;
+      for (let j = i; j < f; j++) {
+        G[off + j] += a * row[j];
+      }
+    }
+  }
+  for (let i = 0; i < f; i++) {
+    for (let j = 0; j < i; j++) {
+      G[i * f + j] = G[j * f + i];
     }
   }
   return G;
 }
 
+// Solve (M^T M + reg*I + sum_i cMinus1 * m_i m_i^T) x = sum_i (1 + cMinus1) * m_i
+// Wait: in Hu-Koren-Volinsky, A = M^T M + reg*I + sum_i (c_i - 1) m_i m_i^T and
+// b = sum_i c_i m_i = sum_i (1 + alpha*r_i) m_i. Using c_i for b (not just c_i - 1)
+// ensures positive preference p=1 with full confidence c_i!
+function alsSolve(others, interactions, gramFlat, f, lambda, alpha, sublinear) {
+  const A = new Float64Array(gramFlat);
+  // Weighted-lambda regularization: scales gently with entity degree so both
+  // sparse and heavy users/items stay well-conditioned without collapsing factors.
+  const reg = lambda * (1 + 0.1 * interactions.length);
+  for (let i = 0; i < f; i++) {
+    A[i * f + i] += reg;
+  }
+  const b = new Float64Array(f);
+  for (let k = 0; k < interactions.length; k++) {
+    const it = interactions[k];
+    const m = others[it.oi];
+    const eff = sublinear ? Math.log1p(it.v) : it.v;
+    const cMinus1 = alpha * eff;
+    const c = 1 + cMinus1;
+    for (let i = 0; i < f; i++) {
+      const mi = m[i];
+      b[i] += c * mi;
+      const wmi = cMinus1 * mi;
+      const off = i * f;
+      for (let j = i; j < f; j++) {
+        A[off + j] += wmi * m[j];
+      }
+    }
+  }
+  for (let i = 0; i < f; i++) {
+    for (let j = 0; j < i; j++) {
+      A[i * f + j] = A[j * f + i];
+    }
+  }
+  return gaussSolve(A, b, f);
+}
+
 function randMatrix(n, f, rng) {
-  const out = [];
+  const out = new Array(n);
+  const scale = 0.1 / Math.sqrt(f);
   for (let i = 0; i < n; i++) {
-    const row = new Array(f);
-    for (let j = 0; j < f; j++) row[j] = 0.01 + rng() * 0.09;
-    out.push(row);
+    const row = new Float64Array(f);
+    for (let j = 0; j < f; j++) row[j] = (rng() - 0.5) * 2 * scale + 0.01;
+    out[i] = row;
+  }
+  return out;
+}
+
+function normalizeRows(matrix, n, f) {
+  const out = new Array(n);
+  for (let i = 0; i < n; i++) {
+    const src = matrix[i];
+    const dst = new Float64Array(f);
+    let norm = 0;
+    for (let j = 0; j < f; j++) norm += src[j] * src[j];
+    norm = Math.sqrt(norm) || 1;
+    for (let j = 0; j < f; j++) dst[j] = src[j] / norm;
+    out[i] = dst;
   }
   return out;
 }
@@ -135,9 +203,10 @@ function randMatrix(n, f, rng) {
 class ImplicitRecommender {
   constructor(opts = {}) {
     this.factors = opts.factors || 8;
-    this.iterations = opts.iterations || 12;
+    this.iterations = opts.iterations || 14;
     this.alpha = opts.alpha != null ? opts.alpha : 40;
     this.lambda = opts.lambda != null ? opts.lambda : 0.1;
+    this.sublinear = opts.sublinear !== false;
     this.seed = opts.seed != null ? opts.seed : 123456789;
     this.userMap = new Map();
     this.itemMap = new Map();
@@ -145,6 +214,9 @@ class ImplicitRecommender {
     this.itemIds = [];
     this.userFactors = null;
     this.itemFactors = null;
+    this.itemFactorsNorm = null;
+    this.itemPop = null;
+    this.YtY = null;
   }
 
   get usersCount() {
@@ -163,9 +235,10 @@ class ImplicitRecommender {
     this.itemMap = new Map();
     this.userIds = [];
     this.itemIds = [];
-    const users = [];
-    const items = [];
 
+    // Aggregate strengths per unique (userId, itemId) pair so repeated plays +
+    // favorites combine cleanly without distorting preference p=1.
+    const userPairs = [];
     for (const it of interactions) {
       if (!it || it.value == null) continue;
       const v = Number(it.value) || 0;
@@ -173,29 +246,46 @@ class ImplicitRecommender {
       const userId = String(it.userId);
       const itemId = String(it.itemId);
       if (!userId || !itemId) continue;
+
       let ui = this.userMap.get(userId);
       if (ui == null) {
-        ui = users.length;
+        ui = userPairs.length;
         this.userMap.set(userId, ui);
         this.userIds.push(userId);
-        users.push([]);
+        userPairs.push(new Map());
       }
       let qi = this.itemMap.get(itemId);
       if (qi == null) {
-        qi = items.length;
+        qi = this.itemIds.length;
         this.itemMap.set(itemId, qi);
         this.itemIds.push(itemId);
-        items.push([]);
       }
-      users[ui].push({ oi: qi, v });
-      items[qi].push({ oi: ui, v });
+      userPairs[ui].set(qi, (userPairs[ui].get(qi) || 0) + v);
     }
 
-    const nU = users.length;
-    const nI = items.length;
+    const nU = this.userIds.length;
+    const nI = this.itemIds.length;
     this.userFactors = null;
     this.itemFactors = null;
-    if (nU < 2 || nI === 0) return this; // not enough signal
+    this.itemFactorsNorm = null;
+    this.itemPop = null;
+    this.YtY = null;
+    if (nU < 2 || nI === 0) return this;
+
+    const users = new Array(nU);
+    const items = Array.from({ length: nI }, () => []);
+    const itemPop = new Float64Array(nI);
+
+    for (let ui = 0; ui < nU; ui++) {
+      const pairs = userPairs[ui];
+      const list = [];
+      for (const [qi, v] of pairs) {
+        list.push({ oi: qi, v });
+        items[qi].push({ oi: ui, v });
+        itemPop[qi] += v;
+      }
+      users[ui] = list;
+    }
 
     let X = randMatrix(nU, f, rng);
     let Y = randMatrix(nI, f, rng);
@@ -203,79 +293,136 @@ class ImplicitRecommender {
     for (let iter = 0; iter < this.iterations; iter++) {
       const YtY = gram(Y, nI, f);
       for (let u = 0; u < nU; u++) {
-        X[u] = alsSolve(Y, users[u], YtY, f, this.lambda, this.alpha);
+        if (users[u].length > 0) {
+          X[u] = alsSolve(Y, users[u], YtY, f, this.lambda, this.alpha, this.sublinear);
+        }
       }
       const XtX = gram(X, nU, f);
       for (let qi = 0; qi < nI; qi++) {
-        Y[qi] = alsSolve(X, items[qi], XtX, f, this.lambda, this.alpha);
+        if (items[qi].length > 0) {
+          Y[qi] = alsSolve(X, items[qi], XtX, f, this.lambda, this.alpha, this.sublinear);
+        }
       }
-    }
-
-    // Normalize factors so cosine == dot (unit length) once.
-    for (let u = 0; u < nU; u++) {
-      let norm = 0;
-      for (let j = 0; j < f; j++) norm += X[u][j] * X[u][j];
-      norm = Math.sqrt(norm) || 1;
-      for (let j = 0; j < f; j++) X[u][j] /= norm;
-    }
-    for (let qi = 0; qi < nI; qi++) {
-      let norm = 0;
-      for (let j = 0; j < f; j++) norm += Y[qi][j] * Y[qi][j];
-      norm = Math.sqrt(norm) || 1;
-      for (let j = 0; j < f; j++) Y[qi][j] /= norm;
     }
 
     this.userFactors = X;
     this.itemFactors = Y;
+    this.itemFactorsNorm = normalizeRows(Y, nI, f);
+    this.itemPop = itemPop;
+    this.YtY = gram(Y, nI, f);
     return this;
   }
 
-  // Ranked unseen (or not-in-excludeIds) items for a user.
-  // Returns [{ id, score }] sorted desc. Empty when model absent / cold user.
+  // Score all eligible items for a given user latent vector x using raw dot product.
+  _scoreUserVec(x, count, excludeIds) {
+    const exclude = excludeIds instanceof Set ? excludeIds : new Set((excludeIds || []).map(String));
+    const Y = this.itemFactors;
+    const scored = [];
+    for (let qi = 0; qi < Y.length; qi++) {
+      const id = this.itemIds[qi];
+      if (exclude.has(id)) continue;
+      const score = dotVec(x, Y[qi]);
+      if (score > 0) scored.push({ id, score });
+    }
+    scored.sort((a, b) => b.score - a.score);
+    return count > 0 ? scored.slice(0, count) : scored;
+  }
+
+  // Ranked unseen items for a known user.
+  // Returns [{ id, score }] sorted desc.
   userRecs(userId, count = 20, excludeIds = []) {
     if (!this.userFactors) return [];
     const ui = this.userMap.get(String(userId));
     if (ui == null) return [];
-    const exclude = excludeIds instanceof Set ? excludeIds : new Set((excludeIds || []).map(String));
-    const x = this.userFactors[ui];
-    const scored = [];
-    const Y = this.itemFactors;
-    for (let qi = 0; qi < Y.length; qi++) {
-      const id = this.itemIds[qi];
-      if (exclude.has(id)) continue;
-      const score = cosineVec(x, Y[qi]);
-      if (score > 0) scored.push({ id, score });
-    }
-    scored.sort((a, b) => b.score - a.score);
-    return scored.slice(0, count);
+    return this._scoreUserVec(this.userFactors[ui], count, excludeIds);
   }
 
-  // Item-item "more like this" via factor cosine. Falls back to item
-  // frequency (most-listened) when the item factor is unknown.
+  // Real-time fold-in for a user not in the training snapshot (or with fresh
+  // session interactions): itemWeights is [{ itemId, value }] or Map<itemId, value>.
+  foldInUser(itemWeights, count = 20, excludeIds = []) {
+    if (!this.itemFactors || !this.YtY) return [];
+    const list = [];
+    const autoExclude = excludeIds instanceof Set ? new Set(excludeIds) : new Set((excludeIds || []).map(String));
+    const entries = itemWeights instanceof Map
+      ? itemWeights.entries()
+      : (Array.isArray(itemWeights) ? itemWeights.map((x) => [x.itemId || x.id, x.value != null ? x.value : 1]) : []);
+
+    for (const [rawId, rawVal] of entries) {
+      const id = String(rawId || '');
+      const v = Number(rawVal) || 0;
+      if (!id || v <= 0) continue;
+      autoExclude.add(id);
+      const qi = this.itemMap.get(id);
+      if (qi != null) list.push({ oi: qi, v });
+    }
+    if (!list.length) return [];
+
+    const x = alsSolve(this.itemFactors, list, this.YtY, this.factors, this.lambda, this.alpha, this.sublinear);
+    return this._scoreUserVec(x, count, autoExclude);
+  }
+
+  // Item-item "more like this" via unit-normalized factor cosine.
   itemRecs(itemId, count = 10, excludeIds = []) {
-    if (!this.itemFactors) return [];
+    if (!this.itemFactorsNorm) return [];
     const qi = this.itemMap.get(String(itemId));
     if (qi == null) return [];
-    const exclude = excludeIds instanceof Set ? excludeIds : new Set((excludeIds || []).map(String));
+    const exclude = excludeIds instanceof Set ? new Set(excludeIds) : new Set((excludeIds || []).map(String));
     exclude.add(String(itemId));
-    const vec = this.itemFactors[qi];
+    const vec = this.itemFactorsNorm[qi];
+    const Y = this.itemFactorsNorm;
     const scored = [];
-    const Y = this.itemFactors;
     for (let j = 0; j < Y.length; j++) {
       const id = this.itemIds[j];
       if (exclude.has(id)) continue;
-      const score = cosineVec(vec, Y[j]);
+      const score = dotVec(vec, Y[j]);
       if (score > 0) scored.push({ id, score });
     }
     scored.sort((a, b) => b.score - a.score);
     return scored.slice(0, count);
   }
 
-  // Shared by all three ranked queries above if further throttling needed.
-  // (kept as a small naming hook used by the server test harness)
+  // Multi-seed item-item similarity: blends weighted normalized item factors
+  // across multiple seed items and ranks nearest neighbors.
+  itemsLike(seeds, count = 12, excludeIds = []) {
+    if (!this.itemFactorsNorm) return [];
+    const f = this.factors;
+    const queryVec = new Float64Array(f);
+    const exclude = excludeIds instanceof Set ? new Set(excludeIds) : new Set((excludeIds || []).map(String));
+    let matchedSeeds = 0;
+
+    for (const s of (seeds || [])) {
+      const id = String(typeof s === 'object' ? (s.itemId || s.id || '') : s);
+      const w = (typeof s === 'object' && s.weight != null) ? Number(s.weight) : 1;
+      if (!id || w <= 0) continue;
+      exclude.add(id);
+      const qi = this.itemMap.get(id);
+      if (qi == null) continue;
+      const vec = this.itemFactorsNorm[qi];
+      for (let j = 0; j < f; j++) queryVec[j] += w * vec[j];
+      matchedSeeds++;
+    }
+    if (!matchedSeeds) return [];
+
+    let norm = 0;
+    for (let j = 0; j < f; j++) norm += queryVec[j] * queryVec[j];
+    norm = Math.sqrt(norm) || 1;
+    for (let j = 0; j < f; j++) queryVec[j] /= norm;
+
+    const Y = this.itemFactorsNorm;
+    const scored = [];
+    for (let j = 0; j < Y.length; j++) {
+      const id = this.itemIds[j];
+      if (exclude.has(id)) continue;
+      const score = dotVec(queryVec, Y[j]);
+      if (score > 0) scored.push({ id, score });
+    }
+    scored.sort((a, b) => b.score - a.score);
+    return scored.slice(0, count);
+  }
+
   static helpers() {
-    return { cosineVec, gaussSolve };
+    return { cosineVec, dotVec, gaussSolve };
   }
 }
 
-module.exports = { ImplicitRecommender, hashString, mulberry32, cosineVec, gaussSolve };
+module.exports = { ImplicitRecommender, hashString, mulberry32, cosineVec, dotVec, gaussSolve };

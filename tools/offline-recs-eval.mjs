@@ -100,7 +100,7 @@ if (train.length < 50) {
 }
 
 const t0 = Date.now();
-const model = new ImplicitRecommender({ factors: 8, iterations: 12, alpha: 40, lambda: 0.1 }).fit(train);
+const model = new ImplicitRecommender().fit(train);
 if (!model.userFactors) {
   console.error('[eval] ALS failed to build a model');
   process.exit(1);

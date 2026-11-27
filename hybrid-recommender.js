@@ -1,27 +1,21 @@
 /* ============================================
    SoundSip — Hybrid Music Recommender
    ============================================
-   Pure-JS (no ML deps) implementation of the
-   hybrid scoring pipeline:
-     1. Token extraction (weighted term vectors)
-     2. IDF across the candidate corpus
-     3. Cosine similarity  (TF-IDF vectors)
-     4. K-Means clustering on audio features
-        (cluster-pre-filter → O(n/k) speedup)
-     5. Popularity-bias correction
-     6. Artist diversity cap
-   Inspired by:
-     r3 (anthonyli358)  — TF-IDF + SVD + evaluation
-     r6 (abdelrhmanelruby) — weighted content + pop bins
-     r1 (unkletam) — cluster-then-similarity shortcut
+   Pure-JS (no ML deps) multi-stage hybrid scoring pipeline:
+     1. Normalized weighted metadata extraction (diacritic-stripped,
+        stop-word filtered, artist/featured/genre/lang/album/title + bigrams)
+     2. Corpus IDF + BM25-saturated TF-IDF sparse vectors
+     3. Multi-interest Rocchio query matching (centroid + max-seed
+        affinity + optional negative-seed subtraction)
+     4. Z-score standardized audio features + deterministic K-Means++
+        clustering with smooth Gaussian RBF cluster affinity
+     5. Optional ALS collaborative score fusion (collabScores)
+     6. Log-normalized popularity + freshness/recency novelty
+     7. Maximal Marginal Relevance (MMR) diversity re-ranking
+        with per-artist and per-album caps
    ============================================ */
 
 'use strict';
-
-// ---- deterministic PRNG (stable k-means) ----
-// FNV-1a hash + mulberry32 so the same seed/candidate set always produces the
-// same clusters (k-means was previously seeded with Math.random(), which made
-// rankings flip between requests for identical inputs).
 
 function hashString(str) {
   let h = 2166136261;
@@ -43,63 +37,88 @@ function mulberry32(seed) {
   };
 }
 
-// ---- term weights (tuned for music) ----
-// Integer occurrence counts (a weight w pushes the token w times). Weights are
-// per-field ratios; keeping them integers avoids the previous fractional-weight
-// hole where e.g. 0.8 still pushed the token exactly once.
+const STOP_WORDS = new Set([
+  'the', 'and', 'of', 'in', 'on', 'to', 'a', 'an', 'for', 'at', 'by', 'from',
+  'with', 'is', 'it', 'as', 'feat', 'ft', 'featuring', 'prod', 'official',
+  'audio', 'video', 'music', 'lyric', 'lyrics', 'song', 'version', 'original'
+]);
 
 const WEIGHTS = {
-  artist:    3,   // primary taste signal
-  genre:     2,
-  language:  2,
-  album:     2,
-  title:     1,
-  year:      1,
-  duration:  1,
-  type:      1,
-  label:     1
+  artist:   3.2,
+  featured: 1.6,
+  genre:    2.2,
+  language: 2.0,
+  album:    1.8,
+  title:    1.0,
+  year:     1.0,
+  duration: 0.8,
+  type:     0.8,
+  label:    1.0
 };
 
-// If enabled, consecutive token pairs of title/album also become tokens. This
-// lets "rolling deep" match "Rolling in the Deep" (multi-word cohesion) at a
-// discounted weight (per anthonyli358's unigram+bigram insight).
 const BIGRAMS = true;
 const BIGRAM_SCALE = 0.5;
+const BM25_K1 = 1.2;
 
-// Blend weights for the final score
-const BLEND = {
-  content:  0.60,
-  pop:      0.25,
-  novelty:  0.15
+const BLEND_CONTENT_ONLY = {
+  content: 0.60,
+  pop:     0.25,
+  novelty: 0.15
 };
 
-// Clustering params
+const BLEND_WITH_COLLAB = {
+  content: 0.50,
+  collab:  0.22,
+  pop:     0.16,
+  novelty: 0.12
+};
+
 const K_MEANS_K = 10;
 const K_MEANS_ITERS = 20;
-const CLUSTER_BOOST = 1.25;       // boost songs in same cluster
 const MAX_PER_ARTIST = 3;
+const MAX_PER_ALBUM = 2;
+const DEFAULT_MMR_LAMBDA = 0.78;
 
-// ---- helpers ----
+// ---- Helpers ----
+
+function decodeEntities(str) {
+  if (!str) return '';
+  return String(str)
+    .replace(/&quot;/g, '"')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&#039;|&apos;/g, "'")
+    .replace(/&nbsp;/g, ' ');
+}
+
+function normalizeStr(str) {
+  return decodeEntities(str)
+    .toLowerCase()
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim();
+}
 
 function artistList(song) {
-  return String(song.artist || '')
-    .split(',')
-    .map(x => x.trim().toLowerCase())
+  return normalizeStr(song.artist || '')
+    .split(/[,&]|feat\.?|ft\.?/i)
+    .map((x) => x.trim())
     .filter(Boolean);
 }
 
 function tokenize(text) {
-  return String(text || '')
-    .toLowerCase()
+  return normalizeStr(text)
     .replace(/[^a-z0-9\s]/g, ' ')
     .split(/\s+/)
-    .filter(t => t.length > 1);
+    .filter((t) => t.length > 1 && !STOP_WORDS.has(t));
 }
 
 function durationBucket(dur) {
-  if (!dur) return '';
-  if (dur < 120) return 'dur:short';
-  if (dur < 240) return 'dur:med';
+  const d = Number(dur) || 0;
+  if (!d) return '';
+  if (d < 120) return 'dur:short';
+  if (d < 240) return 'dur:med';
   return 'dur:long';
 }
 
@@ -110,115 +129,131 @@ function yearBucket(year) {
   return 'year:' + decade + 's';
 }
 
-function decodeEntities(str) {
-  if (!str) return '';
-  return String(str).replace(/&quot;/g, '"').replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<').replace(/&gt;/g, '>')
-    .replace(/&#039;|&apos;/g, "'").replace(/&nbsp;/g, ' ');
-}
+// ---- 1. Term Extraction ----
 
-// ---- 1. Token extraction (weighted term list) ----
-
-function extractTokens(song) {
-  const tokens = [];
-  const push = (t, w) => {
-    const norm = String(t || '').toLowerCase().trim();
-    if (norm && norm.length > 1) {
-      for (let i = 0; i < w; i++) tokens.push(norm);
+function extractWeightedTerms(song) {
+  const tf = new Map();
+  const add = (term, w) => {
+    const norm = String(term || '').trim();
+    if (norm && norm.length > 1 && w > 0) {
+      tf.set(norm, (tf.get(norm) || 0) + w);
     }
   };
 
-  // Artists — highest weight
-  for (const a of artistList(song)) { push(a, WEIGHTS.artist); }
+  // Primary artists (exact artist identity + individual name tokens)
+  for (const a of artistList(song)) {
+    add('artist:' + a, WEIGHTS.artist);
+    for (const part of a.split(/\s+/)) {
+      if (part.length > 2 && !STOP_WORDS.has(part)) add(part, WEIGHTS.artist * 0.45);
+    }
+  }
+
+  // Featured artists
+  if (Array.isArray(song.featured_artists)) {
+    for (const fa of song.featured_artists) {
+      const n = normalizeStr(fa);
+      if (n) add('artist:' + n, WEIGHTS.featured);
+    }
+  }
 
   // Genre / mood
-  const genre = String(song.genre || '').toLowerCase().trim();
+  const genre = normalizeStr(song.genre || '');
   if (genre) {
-    const genreTokens = genre.split(/[,;/\s]+/).filter(Boolean);
-    for (const g of genreTokens) push(g, WEIGHTS.genre);
+    const genreTokens = genre.split(/[,;/\s]+/).filter((t) => t.length > 1);
+    for (const g of genreTokens) add('genre:' + g, WEIGHTS.genre);
   }
 
   // Language
-  const lang = String(song.language || '').toLowerCase().trim();
-  if (lang) push('lang:' + lang, WEIGHTS.language);
+  const lang = normalizeStr(song.language || '');
+  if (lang) add('lang:' + lang, WEIGHTS.language);
 
   // Album unigrams + bigrams
-  const albumTokens = tokenize(decodeEntities(song.album));
-  for (const t of albumTokens) push(t, WEIGHTS.album);
+  const albumTokens = tokenize(song.album);
+  for (const t of albumTokens) add('alb:' + t, WEIGHTS.album);
   if (BIGRAMS) {
-    const w = Math.round(WEIGHTS.album * BIGRAM_SCALE);
+    const bw = WEIGHTS.album * BIGRAM_SCALE;
     for (let i = 0; i < albumTokens.length - 1; i++) {
-      push(albumTokens[i] + ' ' + albumTokens[i + 1], w);
+      add('alb:' + albumTokens[i] + ' ' + albumTokens[i + 1], bw);
     }
   }
 
   // Title unigrams + bigrams
-  const titleTokens = tokenize(decodeEntities(song.title));
-  for (const t of titleTokens) push(t, WEIGHTS.title);
+  const titleTokens = tokenize(song.title);
+  for (const t of titleTokens) add(t, WEIGHTS.title);
   if (BIGRAMS) {
-    const w = Math.max(1, Math.round(WEIGHTS.title * BIGRAM_SCALE));
+    const tw = WEIGHTS.title * BIGRAM_SCALE;
     for (let i = 0; i < titleTokens.length - 1; i++) {
-      push(titleTokens[i] + ' ' + titleTokens[i + 1], w);
+      add(titleTokens[i] + ' ' + titleTokens[i + 1], tw);
     }
   }
 
-  // Year / decade
+  // Era, duration, type, label
   const yb = yearBucket(song.year || song.release_year);
-  if (yb) push(yb, WEIGHTS.year);
+  if (yb) add(yb, WEIGHTS.year);
 
-  // Duration bucket
   const db = durationBucket(song.duration);
-  if (db) push(db, WEIGHTS.duration);
+  if (db) add(db, WEIGHTS.duration);
 
-  // Type (e.g. "song", "album", etc.)
-  const type = String(song.type || '').toLowerCase().trim();
-  if (type) push('type:' + type, WEIGHTS.type);
+  const type = normalizeStr(song.type || '');
+  if (type) add('type:' + type, WEIGHTS.type);
 
-  // Label
-  const label = String(song.label || '').toLowerCase().trim();
-  if (label) push('label:' + label, WEIGHTS.label);
+  const label = normalizeStr(song.label || '');
+  if (label) add('label:' + label, WEIGHTS.label);
 
+  return tf;
+}
+
+// Backwards-compatible token array helper.
+function extractTokens(song) {
+  const tf = extractWeightedTerms(song);
+  const tokens = [];
+  for (const [term, weight] of tf) {
+    const count = Math.max(1, Math.round(weight));
+    for (let i = 0; i < count; i++) tokens.push(term);
+  }
   return tokens;
 }
 
-// ---- 2. IDF computation ----
+// ---- 2. IDF & BM25-Saturated TF-IDF Vectors ----
 
 function computeIDF(corpus) {
   const df = new Map();
-  const N = corpus.length;
+  const N = corpus.length || 1;
 
   for (const song of corpus) {
-    const seen = new Set();
-    for (const t of extractTokens(song)) {
-      if (!seen.has(t)) {
-        seen.add(t);
-        df.set(t, (df.get(t) || 0) + 1);
-      }
+    const terms = extractWeightedTerms(song);
+    for (const term of terms.keys()) {
+      df.set(term, (df.get(term) || 0) + 1);
     }
   }
 
   const idf = new Map();
   for (const [term, count] of df) {
-    idf.set(term, Math.log(1 + N / (1 + count)));
+    idf.set(term, Math.log(1 + (N - count + 0.5) / (count + 0.5)));
   }
   return idf;
 }
 
-// ---- 3. TF-IDF vector ----
-
 function tfidfVector(song, idf) {
   const v = new Map();
-  for (const t of extractTokens(song)) {
-    v.set(t, (v.get(t) || 0) + (idf.get(t) || 0));
+  const terms = extractWeightedTerms(song);
+  for (const [term, rawTf] of terms) {
+    const termIdf = idf.get(term) || 0;
+    if (termIdf <= 0) continue;
+    // BM25-style sublinear saturation so repeated words don't explode magnitude
+    const satTf = ((BM25_K1 + 1) * rawTf) / (BM25_K1 + rawTf);
+    v.set(term, satTf * termIdf);
   }
   return v;
 }
 
-// ---- 4. Cosine similarity ----
-
 function vecDot(a, b) {
+  if (a.size > b.size) return vecDot(b, a);
   let s = 0;
-  for (const [k, w] of a) if (b.has(k)) s += w * b.get(k);
+  for (const [k, w] of a) {
+    const bw = b.get(k);
+    if (bw !== undefined) s += w * bw;
+  }
   return s;
 }
 
@@ -228,70 +263,130 @@ function vecNorm(v) {
   return Math.sqrt(s) || 1;
 }
 
+function normalizeVec(v) {
+  const n = vecNorm(v);
+  const out = new Map();
+  for (const [k, w] of v) out.set(k, w / n);
+  return out;
+}
+
 function cosine(a, b) {
   return vecDot(a, b) / (vecNorm(a) * vecNorm(b));
 }
 
-// ---- 5. K-Means clustering on numeric audio features ----
+// ---- 3. Z-Score Standardized Audio Features & K-Means++ ----
 
-/**
- * Each song is reduced to a fixed-length numeric vector:
- *   [duration, year, playCount, popularity(0-1), ...langOneHot]
- * We cluster to pre-filter: only score candidates in the same cluster.
- */
-function buildAudioVector(song, langSet, maxPop) {
+function buildAudioVector(song, langSet) {
   const vec = [];
-  vec.push((song.duration || 0) / 500);                        // normalized
-  vec.push(((parseInt(song.year) || 2000) - 1980) / 50);       // decade feature
-  vec.push(Math.log1p(Number(song.playCount) || 0));           // log-popularity
-  // One-hot top languages (top 5)
+  vec.push(Number(song.duration) || 180);
+  vec.push(parseInt(song.year || song.release_year, 10) || 2015);
+  vec.push(Math.log1p(Number(song.playCount) || 0));
   const topLangs = [...langSet];
+  const songLang = normalizeStr(song.language || '');
   for (let i = 0; i < Math.min(5, topLangs.length); i++) {
-    vec.push(String(song.language || '').toLowerCase() === topLangs[i] ? 1 : 0);
+    vec.push(songLang === topLangs[i] ? 1 : 0);
   }
-  // Genre token density
-  const genreLen = String(song.genre || '').split(/[,;\s]+/).filter(Boolean).length;
-  vec.push(Math.min(genreLen / 5, 1));  // capped at 5 tokens
+  const genreLen = normalizeStr(song.genre || '').split(/[,;\s]+/).filter(Boolean).length;
+  vec.push(Math.min(genreLen, 5));
   return vec;
 }
 
-function kmeans(songs, k, langSet, maxPop, rng = Math.random) {
-  if (songs.length <= k) return songs.map((_, i) => i).map(() => 0);
-
-  const vectors = songs.map(s => buildAudioVector(s, langSet, maxPop));
-  const dim = vectors[0].length;
+function standardizeVectors(vectors) {
+  if (!vectors.length) return vectors;
   const n = vectors.length;
+  const dim = vectors[0].length;
+  const mean = new Array(dim).fill(0);
+  const std = new Array(dim).fill(0);
 
-  // Initialize centroids (k-means++ style simplified: spread evenly).
-  // rng defaults to Math.random but recommend() passes a deterministic
-  // mulberry32 seeded from the seed IDs so identical inputs cluster identically.
-  let centroids = [];
-  const indices = new Set();
-  for (let i = 0; i < k; i++) {
-    let idx = Math.floor((i * n / k) + Math.floor(rng() * (n / k))) % n;
-    while (indices.has(idx)) idx = (idx + 1) % n;
-    indices.add(idx);
-    centroids.push([...vectors[idx]]);
+  for (let i = 0; i < n; i++) {
+    for (let f = 0; f < dim; f++) mean[f] += vectors[i][f];
+  }
+  for (let f = 0; f < dim; f++) mean[f] /= n;
+
+  for (let i = 0; i < n; i++) {
+    for (let f = 0; f < dim; f++) {
+      const d = vectors[i][f] - mean[f];
+      std[f] += d * d;
+    }
+  }
+  for (let f = 0; f < dim; f++) {
+    std[f] = Math.sqrt(std[f] / n) || 1;
   }
 
-  let assignments = new Array(n).fill(0);
+  return vectors.map((v) => v.map((val, f) => (val - mean[f]) / std[f]));
+}
 
+function squaredDist(a, b) {
+  let d = 0;
+  for (let f = 0; f < a.length; f++) {
+    const diff = a[f] - b[f];
+    d += diff * diff;
+  }
+  return d;
+}
+
+// K-Means++ clustering with standardized features. Returns { assignments, centroids, vectors }.
+function kmeansDetailed(songs, k, langSet, rng = Math.random) {
+  const raw = songs.map((s) => buildAudioVector(s, langSet));
+  const vectors = standardizeVectors(raw);
+  const n = vectors.length;
+  if (n === 0 || k <= 1 || n <= k) {
+    return {
+      assignments: new Array(n).fill(0),
+      centroids: n ? [vectors[0].slice()] : [],
+      vectors
+    };
+  }
+  const dim = vectors[0].length;
+
+  // K-Means++ initialization
+  const centroids = [];
+  const firstIdx = Math.floor(rng() * n) % n;
+  centroids.push(vectors[firstIdx].slice());
+  const minDistSq = new Array(n).fill(Infinity);
+
+  for (let c = 1; c < k; c++) {
+    let total = 0;
+    const latest = centroids[centroids.length - 1];
+    for (let i = 0; i < n; i++) {
+      const d = squaredDist(vectors[i], latest);
+      if (d < minDistSq[i]) minDistSq[i] = d;
+      total += minDistSq[i];
+    }
+    if (total <= 0) {
+      centroids.push(vectors[(firstIdx + c) % n].slice());
+      continue;
+    }
+    let target = rng() * total;
+    let chosen = n - 1;
+    for (let i = 0; i < n; i++) {
+      target -= minDistSq[i];
+      if (target <= 0) {
+        chosen = i;
+        break;
+      }
+    }
+    centroids.push(vectors[chosen].slice());
+  }
+
+  const assignments = new Array(n).fill(0);
   for (let iter = 0; iter < K_MEANS_ITERS; iter++) {
-    // Assign each point to nearest centroid
+    let changed = false;
     for (let i = 0; i < n; i++) {
       let best = 0;
       let bestDist = Infinity;
       for (let c = 0; c < k; c++) {
-        let d = 0;
-        for (let f = 0; f < dim; f++) {
-          const diff = vectors[i][f] - centroids[c][f];
-          d += diff * diff;
+        const d = squaredDist(vectors[i], centroids[c]);
+        if (d < bestDist) {
+          bestDist = d;
+          best = c;
         }
-        if (d < bestDist) { bestDist = d; best = c; }
       }
-      assignments[i] = best;
+      if (assignments[i] !== best) {
+        assignments[i] = best;
+        changed = true;
+      }
     }
-    // Update centroids
     const sums = Array.from({ length: k }, () => new Array(dim).fill(0));
     const counts = new Array(k).fill(0);
     for (let i = 0; i < n; i++) {
@@ -304,140 +399,284 @@ function kmeans(songs, k, langSet, maxPop, rng = Math.random) {
         for (let f = 0; f < dim; f++) centroids[c][f] = sums[c][f] / counts[c];
       }
     }
+    if (!changed) break;
   }
 
-  return assignments;
+  return { assignments, centroids, vectors };
 }
 
-// ---- 6. Main recommend() ----
+function kmeans(songs, k, langSet, _maxPop, rng = Math.random) {
+  return kmeansDetailed(songs, k, langSet, rng).assignments;
+}
+
+// ---- 4. Main Hybrid Recommend ----
 
 /**
- * @param {Object[]} seeds     - user's seed songs (already enriched)
- * @param {Object[]} candidates - pool of candidate songs (already enriched)
- * @param {Object}   opts      - { limit, recentlyPlayedIds[], seedSalt, diversityBonus }
- * @returns {Object[]} - { song, score, sim, pop, why } sorted desc
+ * @param {Object[]} seeds     - user's seed songs (optional .weight, .isFavorite)
+ * @param {Object[]} candidates - pool of candidate songs
+ * @param {Object}   opts      - { limit, recentlyPlayedIds[], negativeSeeds[], collabScores, seedSalt, diversity }
+ * @returns {Object[]}         - [{ song, score, sim, pop, collab, why }] sorted desc
  */
 function recommend(seeds, candidates, opts = {}) {
   const limit = opts.limit || 20;
   if (!seeds.length || !candidates.length) return [];
 
-  // Remove seeds from candidates
-  const seedIds = new Set(seeds.map(s => String(s.id)));
-  const pool = candidates.filter(s => !seedIds.has(String(s.id)));
+  const seedIds = new Set(seeds.map((s) => String(s.id)));
+  const negSeeds = Array.isArray(opts.negativeSeeds) ? opts.negativeSeeds : [];
+  for (const ns of negSeeds) seedIds.add(String(ns.id));
+
+  const pool = candidates.filter((s) => !seedIds.has(String(s.id)));
   if (!pool.length) return [];
 
-  // Deterministic RNG: same seed IDs + same pool always -> same clusters.
-  const seedKey = seeds.map(s => String(s.id)).sort().join('|') + (opts.seedSalt || '');
+  const seedKey = seeds.map((s) => String(s.id)).sort().join('|') + (opts.seedSalt || '');
   const rng = mulberry32(hashString(seedKey));
-
-  // Songs played recently are de-prioritized (novelty).
   const recentSet = new Set((opts.recentlyPlayedIds || []).map(String));
 
-  // Build IDF from seed + pool (so IDF reflects the relevant space)
-  const fullCorpus = [...seeds, ...pool];
+  // Optional collaborative score map (normalized to 0..1)
+  const rawCollab = opts.collabScores;
+  const collabMap = new Map();
+  let maxCollab = 0;
+  if (rawCollab instanceof Map) {
+    for (const [k, v] of rawCollab) {
+      const val = Number(v) || 0;
+      if (val > 0) {
+        collabMap.set(String(k), val);
+        if (val > maxCollab) maxCollab = val;
+      }
+    }
+  } else if (rawCollab && typeof rawCollab === 'object') {
+    for (const [k, v] of Object.entries(rawCollab)) {
+      const val = Number(v) || 0;
+      if (val > 0) {
+        collabMap.set(String(k), val);
+        if (val > maxCollab) maxCollab = val;
+      }
+    }
+  }
+  const hasCollab = maxCollab > 0;
+
+  // Corpus IDF
+  const fullCorpus = [...seeds, ...negSeeds, ...pool];
   const idf = computeIDF(fullCorpus);
 
-  // Build seed vector (sum of all seed TF-IDF vectors — weighted average)
-  const seedVec = new Map();
-  for (const sd of seeds) {
-    for (const [k, w] of tfidfVector(sd, idf)) {
-      seedVec.set(k, (seedVec.get(k) || 0) + w);
+  // Per-seed TF-IDF vectors + weights (recency decay + favorite boost)
+  const useDecay = opts.useRecencyDecay !== false;
+  const seedVecs = [];
+  const centroidVec = new Map();
+  let maxSeedWeight = 0;
+
+  for (let i = 0; i < seeds.length; i++) {
+    const sd = seeds[i];
+    const baseW = sd.weight != null
+      ? Number(sd.weight)
+      : (useDecay ? Math.pow(0.88, i) : 1.0) * (sd.isFavorite ? 1.4 : 1.0);
+    const w = Math.max(0.1, baseW);
+    if (w > maxSeedWeight) maxSeedWeight = w;
+
+    const unit = normalizeVec(tfidfVector(sd, idf));
+    seedVecs.push({ song: sd, vec: unit, weight: w });
+    for (const [term, val] of unit) {
+      centroidVec.set(term, (centroidVec.get(term) || 0) + w * val);
     }
   }
 
-  // Normalize seed vector
-  const seedNorm = vecNorm(seedVec);
-  for (const [k, w] of seedVec) seedVec.set(k, w / seedNorm);
+  // Rocchio negative subtraction if negative seeds are supplied
+  if (negSeeds.length) {
+    const negVec = new Map();
+    for (const ns of negSeeds) {
+      const unit = normalizeVec(tfidfVector(ns, idf));
+      for (const [term, val] of unit) {
+        negVec.set(term, (negVec.get(term) || 0) + val / negSeeds.length);
+      }
+    }
+    const normPos = vecNorm(centroidVec) || 1;
+    for (const [term, val] of centroidVec) centroidVec.set(term, val / normPos);
+    for (const [term, nval] of negVec) {
+      if (centroidVec.has(term)) {
+        const updated = centroidVec.get(term) - 0.35 * nval;
+        if (updated > 0) centroidVec.set(term, updated);
+        else centroidVec.delete(term);
+      }
+    }
+  }
+  const normQueryVec = normalizeVec(centroidVec);
 
-  // Language diversity: track which languages appear in seeds
-  const langSet = new Set(seeds.map(s => String(s.language || '').toLowerCase()).filter(Boolean));
-  const maxPop = Math.max(1, ...pool.map(s => Number(s.playCount) || 0));
-
-  // K-Means clustering
+  // Clustering over standardized audio features
   const allSongs = [...seeds, ...pool];
-  const allLangs = [...new Set(allSongs.map(s => String(s.language || '').toLowerCase()).filter(Boolean))].slice(0, 5);
-  const k = Math.min(K_MEANS_K, Math.ceil(pool.length / 5));
-  const assignments = kmeans(allSongs, k, allLangs, maxPop, rng);
+  const allLangs = [...new Set(allSongs.map((s) => normalizeStr(s.language || '')).filter(Boolean))].slice(0, 5);
+  const k = Math.max(1, Math.min(K_MEANS_K, Math.ceil(pool.length / 5)));
+  const { assignments, centroids, vectors: audioVecs } = kmeansDetailed(allSongs, k, allLangs, rng);
+  const audioDim = audioVecs.length ? audioVecs[0].length : 1;
 
-  // Map seeds to their cluster(s)
   const seedClusters = new Set();
-  for (let i = 0; i < seeds.length; i++) seedClusters.add(assignments[i]);
+  const seedCentroids = [];
+  for (let i = 0; i < seeds.length; i++) {
+    const cid = assignments[i];
+    if (!seedClusters.has(cid)) {
+      seedClusters.add(cid);
+      if (centroids[cid]) seedCentroids.push(centroids[cid]);
+    }
+  }
 
-  // Score every candidate
+  const maxPop = Math.max(1, ...pool.map((s) => Number(s.playCount) || 0));
+  const blend = hasCollab ? BLEND_WITH_COLLAB : BLEND_CONTENT_ONLY;
+
+  // Score candidates
   const scored = [];
   for (let i = 0; i < pool.length; i++) {
     const s = pool[i];
+    const id = String(s.id);
     const idx = seeds.length + i;
-    const clusterId = assignments[idx];
-    const inSeedCluster = seedClusters.has(clusterId);
+    const vec = normalizeVec(tfidfVector(s, idf));
 
-    // Content similarity (TF-IDF cosine)
-    const vec = tfidfVector(s, idf);
-    let sim = cosine(seedVec, vec);
+    // Multi-interest content score: centroid similarity + strongest individual seed match
+    const centroidSim = vecDot(normQueryVec, vec);
+    let maxIndividualSim = 0;
+    let bestSeed = seeds[0];
+    for (const sv of seedVecs) {
+      const sim = (sv.weight / (maxSeedWeight || 1)) * vecDot(sv.vec, vec);
+      if (sim > maxIndividualSim) {
+        maxIndividualSim = sim;
+        bestSeed = sv.song;
+      }
+    }
+    let sim = 0.58 * centroidSim + 0.42 * maxIndividualSim;
 
-    // Boost if in same cluster
-    if (inSeedCluster) sim *= CLUSTER_BOOST;
+    // Soft Gaussian RBF cluster affinity
+    if (seedCentroids.length && audioVecs[idx]) {
+      let minDistSq = Infinity;
+      for (const sc of seedCentroids) {
+        const d = squaredDist(audioVecs[idx], sc);
+        if (d < minDistSq) minDistSq = d;
+      }
+      const rbf = Math.exp(-minDistSq / (2 * audioDim * 0.5));
+      const inClusterBonus = seedClusters.has(assignments[idx]) ? 0.06 : 0;
+      sim *= (1 + 0.28 * rbf + inClusterBonus);
+    }
 
-    if (sim <= 0) continue;
+    const collabN = hasCollab ? (collabMap.get(id) || 0) / maxCollab : 0;
+    if (sim <= 0 && collabN <= 0) continue;
 
-    // Popularity (log-normalized, capped to avoid super-popular bias)
     const popN = Math.log1p(Number(s.playCount) || 0) / Math.log1p(maxPop);
 
-    // Novelty: already-played-recently songs get a fixed low abstain score,
-    // otherwise base 1.0 plus a freshness bump for new releases.
     let noveltyScore = 1.0;
-    if (recentSet.has(String(s.id)) || s.recentlyPlayed) noveltyScore = 0.2;
-    else if (s.year && parseInt(s.year) >= 2024) noveltyScore = 1.15;
-    else if (s.year && parseInt(s.year) >= 2020) noveltyScore = 1.05;
+    if (recentSet.has(id) || s.recentlyPlayed) noveltyScore = 0.2;
+    else if (s.year && parseInt(s.year, 10) >= 2024) noveltyScore = 1.15;
+    else if (s.year && parseInt(s.year, 10) >= 2020) noveltyScore = 1.05;
 
     const contentScore = Math.min(sim, 1.0);
-    const score = BLEND.content * contentScore
-                + BLEND.pop * popN
-                + BLEND.novelty * noveltyScore;
+    const score = blend.content * contentScore
+                + (hasCollab ? blend.collab * collabN : 0)
+                + blend.pop * popN
+                + blend.novelty * noveltyScore;
 
-    if (score > 0) scored.push({ song: s, score, sim: contentScore, pop: popN });
-  }
-
-  // Sort by score descending
-  scored.sort((a, b) => b.score - a.score);
-
-  // Artist diversity cap (max MAX_PER_ARTIST per artist)
-  const perArt = new Map();
-  const out = [];
-  for (const r of scored) {
-    const key = (artistList(r.song)[0] || '?').toLowerCase();
-    if ((perArt.get(key) || 0) >= MAX_PER_ARTIST) continue;
-    perArt.set(key, (perArt.get(key) || 0) + 1);
-
-    // Build human-readable "why" tag
-    r.why = buildWhyTag(r.song, seeds);
-    out.push(r);
-    if (out.length >= limit) break;
-  }
-
-  return out;
-}
-
-function buildWhyTag(song, seeds) {
-  const sa = new Set(artistList(song).map(x => x.toLowerCase()));
-  for (const sd of seeds) {
-    if (artistList(sd).some(a => sa.has(String(a).toLowerCase()))) {
-      const matchedArtist = artistList(sd).find(a => sa.has(String(a).toLowerCase()));
-      return matchedArtist ? 'Same artist: ' + matchedArtist : 'Same artist';
+    if (score > 0) {
+      scored.push({
+        song: s,
+        vec,
+        score,
+        sim: contentScore,
+        pop: popN,
+        collab: collabN,
+        bestSeed
+      });
     }
   }
-  const genre = String(song.genre || '').toLowerCase().trim();
+
+  if (!scored.length) return [];
+
+  scored.sort((a, b) => b.score - a.score);
+
+  // ---- MMR Diversity Re-Ranking + Artist/Album Caps ----
+  const mmrLambda = opts.diversity != null ? opts.diversity : DEFAULT_MMR_LAMBDA;
+  const topScore = scored[0].score || 1;
+  const candidatePool = scored.slice(0, Math.min(scored.length, Math.max(limit * 5, 40)));
+  const selected = [];
+  const selectedIdx = new Set();
+  const perArtist = new Map();
+  const perAlbum = new Map();
+
+  while (selected.length < limit && selectedIdx.size < candidatePool.length) {
+    let bestPos = -1;
+    let bestMmr = -Infinity;
+
+    for (let i = 0; i < candidatePool.length; i++) {
+      if (selectedIdx.has(i)) continue;
+      const item = candidatePool[i];
+      const artKey = artistList(item.song)[0] || '?';
+      if ((perArtist.get(artKey) || 0) >= MAX_PER_ARTIST) continue;
+
+      const albKey = normalizeStr(item.song.album || '');
+      if (albKey && (perAlbum.get(albKey) || 0) >= MAX_PER_ALBUM) continue;
+
+      let maxRedundancy = 0;
+      for (const prev of selected) {
+        const red = vecDot(item.vec, prev.vec);
+        if (red > maxRedundancy) maxRedundancy = red;
+      }
+
+      const normRel = item.score / topScore;
+      const mmr = mmrLambda * normRel - (1 - mmrLambda) * maxRedundancy;
+      if (mmr > bestMmr) {
+        bestMmr = mmr;
+        bestPos = i;
+      }
+    }
+
+    if (bestPos === -1) break;
+    const picked = candidatePool[bestPos];
+    selectedIdx.add(bestPos);
+    selected.push(picked);
+    const artKey = artistList(picked.song)[0] || '?';
+    perArtist.set(artKey, (perArtist.get(artKey) || 0) + 1);
+    const albKey = normalizeStr(picked.song.album || '');
+    if (albKey) perAlbum.set(albKey, (perAlbum.get(albKey) || 0) + 1);
+  }
+
+  // Fallback fill if strict caps left fewer than limit
+  if (selected.length < limit) {
+    for (let i = 0; i < candidatePool.length && selected.length < limit; i++) {
+      if (!selectedIdx.has(i)) {
+        selectedIdx.add(i);
+        selected.push(candidatePool[i]);
+      }
+    }
+  }
+
+  return selected.map((r) => ({
+    song: r.song,
+    score: r.score,
+    sim: r.sim,
+    pop: r.pop,
+    collab: r.collab,
+    why: buildWhyTag(r.song, seeds, r)
+  }));
+}
+
+function buildWhyTag(song, seeds, meta = null) {
+  const sa = new Set(artistList(song));
+  for (const sd of seeds) {
+    const matched = artistList(sd).find((a) => sa.has(a));
+    if (matched) return 'Same artist: ' + matched;
+  }
+  if (meta && meta.collab >= 0.45 && meta.sim < 0.25) {
+    return 'Listeners with similar taste also played';
+  }
+  const genre = normalizeStr(song.genre || '');
   if (genre) {
     for (const sd of seeds) {
-      if (String(sd.genre || '').toLowerCase().trim() === genre) {
+      if (normalizeStr(sd.genre || '') === genre) {
         return 'Same genre: ' + genre;
       }
     }
   }
-  const lang = String(song.language || '').toLowerCase();
+  if (meta && meta.bestSeed && meta.bestSeed.title && meta.sim >= 0.22) {
+    return 'Matches "' + String(meta.bestSeed.title).slice(0, 24) + '" vibe';
+  }
+  const lang = normalizeStr(song.language || '');
   if (lang) {
     for (const sd of seeds) {
-      if (String(sd.language || '').toLowerCase() === lang) {
+      if (normalizeStr(sd.language || '') === lang) {
         return 'Same language: ' + lang;
       }
     }
@@ -445,15 +684,90 @@ function buildWhyTag(song, seeds) {
   return 'You might like this';
 }
 
-// ---- Export ----
+// Build multiple disjoint taste-cluster mixes ("Daily Mix 1", "Daily Mix 2")
+// when the user's seed history spans more than one cluster/language/artist.
+function buildMixes(seeds, candidates, opts = {}) {
+  const maxMixes = opts.maxMixes || 2;
+  const songsPerMix = opts.songsPerMix || 12;
+  if (!Array.isArray(seeds) || seeds.length < 3 || !Array.isArray(candidates) || candidates.length < 6) {
+    return [];
+  }
+
+  const allLangs = [...new Set([...seeds, ...candidates].map((s) => normalizeStr(s.language || '')).filter(Boolean))].slice(0, 5);
+  const k = Math.max(2, Math.min(4, Math.ceil(seeds.length / 3)));
+  const rng = mulberry32(hashString('mix:' + seeds.map((s) => String(s.id)).sort().join('|')));
+  const { assignments } = kmeansDetailed(seeds, k, allLangs, rng);
+
+  const byCluster = new Map();
+  for (let i = 0; i < seeds.length; i++) {
+    const cid = assignments[i];
+    if (!byCluster.has(cid)) byCluster.set(cid, []);
+    byCluster.get(cid).push(seeds[i]);
+  }
+
+  const rankedClusters = [...byCluster.values()]
+    .map((group) => ({
+      group,
+      score: group.reduce((sum, s) => sum + (Number(s.weight) || 1), 0)
+    }))
+    .sort((a, b) => b.score - a.score);
+
+  if (rankedClusters.length < 2) return [];
+
+  const mixes = [];
+  const usedIds = new Set((opts.recentlyPlayedIds || []).map(String));
+
+  for (let m = 0; m < Math.min(maxMixes, rankedClusters.length); m++) {
+    const clusterSeeds = rankedClusters[m].group;
+    const pool = candidates.filter((c) => !usedIds.has(String(c.id)));
+    if (pool.length < 4) break;
+
+    const recs = recommend(clusterSeeds, pool, {
+      limit: songsPerMix,
+      recentlyPlayedIds: [...usedIds],
+      negativeSeeds: opts.negativeSeeds,
+      collabScores: opts.collabScores,
+      diversity: 0.76,
+      seedSalt: ':mix' + (m + 1)
+    });
+    if (recs.length < 4) continue;
+
+    for (const r of recs) usedIds.add(String(r.song.id));
+
+    // Name subtitle from dominant artists / language in this cluster
+    const topArtists = [];
+    const seenArt = new Set();
+    for (const s of [...clusterSeeds, ...recs.map((r) => r.song)]) {
+      const a = String(s.artist || '').split(',')[0].trim();
+      const ak = normalizeStr(a);
+      if (a && ak && !seenArt.has(ak)) {
+        seenArt.add(ak);
+        topArtists.push(decodeEntities(a));
+      }
+      if (topArtists.length >= 3) break;
+    }
+    const reason = topArtists.length ? topArtists.join(', ') : 'Tailored blend for you';
+    mixes.push({
+      id: 'daily-mix-' + (m + 1),
+      title: 'Daily Mix ' + (m + 1),
+      reason,
+      recs
+    });
+  }
+  return mixes;
+}
 
 module.exports = {
   recommend,
+  buildMixes,
   extractTokens,
+  extractWeightedTerms,
   computeIDF,
   cosine,
   tfidfVector,
   kmeans,
+  kmeansDetailed,
   buildAudioVector,
+  standardizeVectors,
   buildWhyTag
 };

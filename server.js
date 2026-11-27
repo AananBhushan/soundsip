@@ -22,6 +22,25 @@ const jiosaavnAppPromise = import('./jiosaavn-bridge.mjs').then(
 const hybridRec = require('./hybrid-recommender');
 // Implicit-feedback ALS collaborative recommender (also pure JS / no deps).
 const collabRec = require('./collaborative-recommender');
+// Lexical, fuzzy, phonetic, and personalized search helpers.
+const {
+  decodeEntities,
+  artistList,
+  normalizeText,
+  phoneticKey,
+  levenshtein,
+  fuseHotSearches,
+  tokensMatch,
+  scoreSearchRow,
+  rankStrings,
+  pickBestImage,
+  mapSearchArtist,
+  mapSearchAlbum,
+  mapSearchPlaylist,
+  buildUserTasteProfile,
+  rankSearchSongs,
+  pickTopResult
+} = require('./search-utils');
 
 const app = express();
 const PORT = process.env.PORT || 8080;
@@ -62,25 +81,113 @@ app.get('/healthz', (req, res) => {
 
 // ---------- Song Battle: AI Judge ----------
 
+function summarizeEntryMetrics(entry) {
+  const songs = Array.isArray(entry.songs) ? entry.songs : [];
+  const artists = new Set();
+  const albums = new Set();
+  let totalDur = 0;
+  let durCount = 0;
+  for (const s of songs) {
+    for (const a of String(s.artist || '').split(/[,&]|feat\.?|ft\.?/i)) {
+      const norm = a.trim().toLowerCase();
+      if (norm) artists.add(norm);
+    }
+    if (s.album) albums.add(String(s.album).trim().toLowerCase());
+    const d = Number(s.duration) || 0;
+    if (d > 0) {
+      totalDur += d;
+      durCount++;
+    }
+  }
+  return {
+    trackCount: songs.length,
+    uniqueArtists: artists.size,
+    uniqueAlbums: albums.size,
+    avgDurationSec: durCount ? Math.round(totalDur / durCount) : 0
+  };
+}
+
 function buildJudgePrompt(entries) {
   const lines = entries.map((e, i) => {
     const songs = e.songs
-      .map(s => `"${s.title}" by ${s.artist}${s.album ? ` (Album: ${s.album})` : ''}`)
-      .join(', ');
-    return `${i + 1}. ${e.nickname}: ${songs}`;
+      .map(s => {
+        const meta = [
+          s.album ? `Album: ${s.album}` : '',
+          s.genre ? `Genre: ${s.genre}` : '',
+          s.language ? `Lang: ${s.language}` : '',
+          s.duration ? `${Math.round(Number(s.duration))}s` : ''
+        ].filter(Boolean).join(', ');
+        return `"${s.title}" by ${s.artist || 'Unknown'}${meta ? ` (${meta})` : ''}`;
+      })
+      .join('; ');
+    const m = summarizeEntryMetrics(e);
+    const stats = `[${m.trackCount} tracks, ${m.uniqueArtists} unique artists${m.avgDurationSec ? `, avg ${m.avgDurationSec}s` : ''}]`;
+    return `${i + 1}. ${e.nickname} ${stats}: ${songs}`;
   }).join('\n');
 
-  return `You are a witty, fair music critic judging a "Song Battle" round. Each contestant picked songs from a shared music library. Judge whose overall music taste is BEST this round.
+  return `You are a witty, perceptive music critic judging a "Song Battle" round. Each contestant picked songs from a shared music library. Judge whose overall music taste is BEST this round.
 
-Consider: vibe and cohesion of their picks, variety, boldness/originality, and how well the songs work together as a set.
+Evaluate each set on four dimensions (implicitly combining them into one 0-10 score):
+1. Vibe & sonic cohesion (do the tracks flow together or tell a story?)
+2. Range & variety (artist/mood diversity without feeling random)
+3. Boldness & originality (inspired deep cuts or clever pairings over obvious picks)
+4. Replayability & emotional impact
 
 Contestants and their songs:
 ${lines}
 
 Respond with ONLY valid JSON in exactly this shape:
-{"winner":"<nickname of best contestant>","scores":[{"nickname":"<nickname>","score":<number 0-10>,"note":"<max 12 words>"}],"reasoning":"<2-3 sentences explaining the winner's taste>"}
+{"winner":"<nickname of best contestant>","scores":[{"nickname":"<nickname>","score":<number 0-10>,"note":"<punchy critique, max 12 words>"}],"reasoning":"<2-3 sharp sentences comparing the sets and explaining why the winner stands out>"}
 
-The "winner" value MUST be one of the contestant nicknames above, spelled exactly.`;
+Rules:
+- "scores" MUST include every contestant listed above once, with numeric scores from 0 to 10 (decimals allowed, avoid ties when possible).
+- "winner" MUST be the highest-scoring contestant's nickname, spelled identically.`;
+}
+
+function normalizeJudgeVerdict(parsed, entries) {
+  const nicknames = entries.map(e => e.nickname);
+  const byNick = new Map();
+  for (const s of (Array.isArray(parsed.scores) ? parsed.scores : [])) {
+    if (!s || !s.nickname) continue;
+    const key = String(s.nickname).trim();
+    const matchedNick = nicknames.find(n => n === key) ||
+      nicknames.find(n => n.toLowerCase() === key.toLowerCase());
+    if (!matchedNick || byNick.has(matchedNick)) continue;
+    const rawScore = Number(s.score);
+    const clamped = Number.isFinite(rawScore)
+      ? Math.round(Math.min(10, Math.max(0, rawScore)) * 10) / 10
+      : 5.0;
+    byNick.set(matchedNick, {
+      nickname: matchedNick,
+      score: clamped,
+      note: s.note ? String(s.note).trim().slice(0, 120) : ''
+    });
+  }
+
+  // Ensure every contestant has a score entry.
+  const scores = nicknames.map(nick => byNick.get(nick) || {
+    nickname: nick,
+    score: 5.0,
+    note: 'Solid selection'
+  });
+
+  const sorted = scores.slice().sort((a, b) => b.score - a.score);
+  const topScore = sorted[0] ? sorted[0].score : 0;
+  const rawWinner = String(parsed.winner || '').trim();
+  const matchedWinner = nicknames.find(n => n === rawWinner) ||
+    nicknames.find(n => n.toLowerCase() === rawWinner.toLowerCase());
+
+  // Keep matchedWinner only if it exists and isn't clearly below the top score.
+  const winnerEntry = matchedWinner ? scores.find(s => s.nickname === matchedWinner) : null;
+  const winner = (winnerEntry && winnerEntry.score >= topScore - 0.1)
+    ? matchedWinner
+    : (sorted[0] ? sorted[0].nickname : nicknames[0]);
+
+  return {
+    winner,
+    scores,
+    reasoning: String(parsed.reasoning || '').trim() || `${winner} delivered the strongest overall set.`
+  };
 }
 
 function extractJson(text) {
@@ -184,16 +291,9 @@ app.post('/api/battle/judge', async (req, res) => {
         continue;
       }
 
-      // Sanitize: the winner must be one of the entered nicknames; fall back to
-      // the highest score if the model drifted.
-      const nicknames = entries.map(e => e.nickname);
-      if (!nicknames.includes(parsed.winner)) {
-        const top = (parsed.scores || []).slice()
-          .sort((a, b) => (b.score || 0) - (a.score || 0))[0];
-        if (top && nicknames.includes(top.nickname)) parsed.winner = top.nickname;
-      }
-
-      verdict = parsed;
+      // Sanitize and normalize scores/winner so every contestant has a clamped
+      // 0-10 entry and the winner matches the top-scoring nickname.
+      verdict = normalizeJudgeVerdict(parsed, entries);
     }
 
     if (!verdict) {
@@ -263,6 +363,7 @@ async function supabasePost(path, body) {
 const REC_CACHE_TTL_MS = 5 * 60 * 1000;
 const SUGGEST_CACHE_TTL_MS = 30 * 1000;
 const COLLAB_CACHE_TTL_MS = 30 * 60 * 1000;
+const JIO_SONG_CACHE_TTL_MS = 30 * 60 * 1000;
 
 // Small LRU with per-entry TTL. Evicts the least-recently-used entry once over
 // capacity and drops stale entries on read. Replaces the unbounded Map caches
@@ -299,6 +400,9 @@ class TtlLruCache {
     }
     this.map.set(key, { at: Date.now(), ttl, payload });
   }
+  delete(key) {
+    return this.map.delete(key);
+  }
   stats() {
     return {
       size: this.map.size,
@@ -313,8 +417,33 @@ class TtlLruCache {
 
 const recCache = new TtlLruCache(250);
 const suggestCache = new TtlLruCache(80);
+const jioSongCache = new TtlLruCache(400);
+const sessionSignalsCache = new TtlLruCache(500);
+const SESSION_SIGNAL_TTL_MS = 2 * 60 * 60 * 1000;
 const collabCache = { at: 0, model: null }; // ALS model refreshed every 30 min
 const catalogCache = { at: 0, rows: null };
+let collabInFlight = null;
+let catalogInFlight = null;
+let playbackEventsTableAvailable = true;
+
+const BROWSE_CATEGORIES = ['Hindi', 'English', 'Punjabi', 'Pop', 'Romantic', 'Party', 'Retro', 'Tamil'];
+
+function invalidateUserRecs(uid) {
+  if (!uid) return;
+  recCache.delete('home:' + uid);
+  recCache.delete('jhome:' + uid);
+  recCache.delete('recs:' + uid);
+}
+
+function getOrCreateSessionSignals(uid) {
+  if (!uid) return null;
+  let state = sessionSignalsCache.get(uid);
+  if (!state) {
+    state = { plays: new Map(), skips: new Map(), skippedArtists: new Map() };
+  }
+  sessionSignalsCache.set(uid, state, SESSION_SIGNAL_TTL_MS);
+  return state;
+}
 
 function storageUrl(bucket, path) {
   if (!path) return '';
@@ -368,214 +497,304 @@ function sanitizeUid(raw) {
 
 async function loadCatalog() {
   if (catalogCache.rows && Date.now() - catalogCache.at < REC_CACHE_TTL_MS) return catalogCache.rows;
-  const rows = await supabaseGet(
-    'songs?select=id,title,artist,album,duration,file_path,cover_path,genre&order=id'
-  );
-  catalogCache.at = Date.now();
-  catalogCache.rows = rows;
-  return rows;
-}
-
-// ---- Search-string helpers (typo tolerance + fuzzy grouping) ----
-// Hybrid content scoring now lives in hybrid-recommender.js; this section is
-// only the substring/edit-distance machinery used by suggest + hot-searches.
-
-function artistList(song) {
-  return String(song.artist || '')
-    .split(',')
-    .map((x) => x.trim())
-    .filter(Boolean);
-}
-
-// Lowercase + strip diacritics so "José" matches "jose".
-function normalizeText(str) {
-  return String(str || '')
-    .toLowerCase()
-    .normalize('NFKD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .trim();
-}
-
-function levenshtein(a, b) {
-  a = String(a || '');
-  b = String(b || '');
-  if (a === b) return 0;
-  if (!a) return b.length;
-  if (!b) return a.length;
-  if (Math.abs(a.length - b.length) > 4) return 99; // cheap gate: big edits not wanted
-  const m = a.length;
-  const n = b.length;
-  const prev = new Array(n + 1);
-  const cur = new Array(n + 1);
-  for (let j = 0; j <= n; j++) prev[j] = j;
-  for (let i = 1; i <= m; i++) {
-    cur[0] = i;
-    for (let j = 1; j <= n; j++) {
-      cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+  if (catalogInFlight) return catalogInFlight;
+  catalogInFlight = (async () => {
+    try {
+      const rows = await supabaseGet(
+        'songs?select=id,title,artist,album,duration,file_path,cover_path,genre&order=id'
+      );
+      catalogCache.at = Date.now();
+      catalogCache.rows = rows;
+      return rows;
+    } finally {
+      catalogInFlight = null;
     }
-    for (let j = 0; j <= n; j++) prev[j] = cur[j];
+  })();
+  return catalogInFlight;
+}
+
+// ---- User engagement hydration (favorites + recents + snapshots + session skips) ----
+
+function snapshotRowToSong(songId, songType, snap, catalogById) {
+  const id = String(songId || '');
+  if (snap && typeof snap === 'object' && snap.title) {
+    return {
+      id,
+      title: decodeEntities(snap.title),
+      artist: decodeEntities(snap.artist || ''),
+      album: decodeEntities(snap.album || ''),
+      duration: Number(snap.duration) || 0,
+      file: snap.file || snap.fileUrl || '',
+      cover: snap.cover || snap.coverUrl || '',
+      language: snap.language || '',
+      genre: snap.genre || snap.language || '',
+      playCount: Number(snap.playCount) || 0,
+      isJioSaavn: songType === 'jiosaavn' || isJioSaavnId(id)
+    };
   }
-  return prev[n];
+  const libRow = catalogById.get(id);
+  if (libRow) return toClientHybridSong(libRow);
+  return null;
 }
 
-function trigrams(str) {
-  const s = normalizeText(str);
-  if (s.length < 3) return [s];
-  const out = [];
-  for (let i = 0; i + 3 <= s.length; i++) out.push(s.slice(i, i + 3));
-  return out;
-}
+async function hydrateUserSignals(uid, catalogInput = null) {
+  const result = {
+    allSeeds: [],
+    negativeSeeds: [],
+    recentPlayedIds: [],
+    favSet: new Set(),
+    userItemWeights: new Map(),
+    negativeIds: new Set(),
+    negativeArtists: new Set()
+  };
+  if (!uid || !SUPABASE_URL || !SUPABASE_SERVICE_KEY) return result;
 
-function diceCoeff(a, b) {
-  const A = trigrams(a);
-  const B = trigrams(b);
-  if (!A.length || !B.length) return normalizeText(a) === normalizeText(b) ? 1 : 0;
-  const set = new Set(B);
-  let overlap = 0;
-  for (const t of A) if (set.has(t)) overlap++;
-  return (2 * overlap) / (A.length + B.length);
-}
+  const session = sessionSignalsCache.get(uid);
+  if (session) {
+    for (const [sid, info] of session.skips) {
+      result.negativeIds.add(sid);
+      if (info && info.song) result.negativeSeeds.push(info.song);
+    }
+    for (const [ak, cnt] of session.skippedArtists) {
+      if (cnt >= 2) result.negativeArtists.add(ak);
+    }
+  }
 
-// Group near-duplicate hot searches (typos / case / accents) via trigram dice
-// >= threshold or containment, keeping the most common representative.
-function fuseHotSearches(entries, threshold = 0.6) {
-  const reps = [];
-  for (const [query, count] of entries) {
-    const a = normalizeText(query);
-    let merged = false;
-    for (const rep of reps) {
-      const b = normalizeText(rep.query);
-      if (a === b || diceCoeff(a, b) >= threshold || a.includes(b) || b.includes(a)) {
-        rep.count += count;
-        merged = true;
-        break;
+  let recentRows = [];
+  let favRows = [];
+  let catalog = catalogInput;
+  try {
+    const tasks = [
+      supabaseGet(
+        `recently_played?select=song_id,song_type,song_snapshot,played_at&user_id=eq.${encodeURIComponent(uid)}&order=played_at.desc&limit=30`
+      ).catch(() => []),
+      supabaseGet(
+        `favorites?select=song_id,song_type,song_snapshot&user_id=eq.${encodeURIComponent(uid)}&limit=100`
+      ).catch(() => []),
+      catalog ? Promise.resolve(catalog) : loadCatalog().catch(() => [])
+    ];
+    if (playbackEventsTableAvailable) {
+      tasks.push(
+        supabaseGet(
+          `playback_events?select=song_id,event_type,created_at&user_id=eq.${encodeURIComponent(uid)}&order=created_at.desc&limit=40`
+        ).catch((err) => {
+          if (/42P01|playback_events/i.test(String(err && err.message))) {
+            playbackEventsTableAvailable = false;
+          }
+          return [];
+        })
+      );
+    }
+    const res = await Promise.all(tasks);
+    recentRows = Array.isArray(res[0]) ? res[0] : [];
+    favRows = Array.isArray(res[1]) ? res[1] : [];
+    catalog = Array.isArray(res[2]) ? res[2] : [];
+    const pbEvents = Array.isArray(res[3]) ? res[3] : [];
+    for (const ev of pbEvents) {
+      const sid = String(ev.song_id || '');
+      if (!sid) continue;
+      if (ev.event_type === 'skip') result.negativeIds.add(sid);
+      if (ev.event_type === 'complete') {
+        result.userItemWeights.set(sid, (result.userItemWeights.get(sid) || 0) + 0.6);
       }
     }
-    if (!merged) reps.push({ query, count });
-  }
-  return reps.sort((x, y) => y.count - x.count);
-}
+  } catch (err) { /* personalization optional */ }
 
-// Row-level typeahead scoring (prefix > typo > substring, per field weight):
-//   title token:  prefix +3 | edit<=1 +2 | anywhere +1.5    exact field +6
-//   artist token: prefix +2 | edit<=1 +1.5 | anywhere +1    exact field +2
-//   album token:  prefix +1 | edit<=1 +0.5 | anywhere +0.5  exact field +1
-function scoreSearchRow(row, q) {
-  const norm = normalizeText(q);
-  const tokens = norm.split(/\s+/).filter((t) => t.length > 1);
-  if (!tokens.length) return 0;
-  let score = 0;
-  const hit = (field, w, exactField) => {
-    const f = normalizeText(field);
-    if (!f) return;
-    for (const tok of tokens) {
-      if (f === tok) continue; // exact whole-field handled below
-      if (f.startsWith(tok)) { score += w.prefix; continue; }
-      if (f.includes(tok)) { score += w.inclusion; continue; }
-      if (levenshtein(tok, f.slice(0, tok.length)) <= 1) { score += w.edit; continue; }
+  const catalogById = new Map((catalog || []).map((s) => [String(s.id), s]));
+  const recentOrder = new Map();
+  const snapshotMap = new Map();
+
+  recentRows.forEach((r, idx) => {
+    const id = String(r.song_id || '');
+    if (!id) return;
+    if (!recentOrder.has(id)) {
+      recentOrder.set(id, idx);
+      result.recentPlayedIds.push(id);
     }
-    if (f === norm) score += exactField;
-  };
-  hit(row.title, { prefix: 3, edit: 2, inclusion: 1.5 }, 6);
-  hit(row.artist, { prefix: 2, edit: 1.5, inclusion: 1 }, 2);
-  hit(row.album, { prefix: 1, edit: 0.5, inclusion: 0.5 }, 1);
-  return score;
+    result.userItemWeights.set(id, (result.userItemWeights.get(id) || 0) + Math.pow(0.9, idx));
+    const parsed = snapshotRowToSong(id, r.song_type, r.song_snapshot, catalogById);
+    if (parsed) snapshotMap.set(id, parsed);
+  });
+
+  for (const r of favRows) {
+    const id = String(r.song_id || '');
+    if (!id) continue;
+    result.favSet.add(id);
+    result.userItemWeights.set(id, (result.userItemWeights.get(id) || 0) + 2.2);
+    if (!snapshotMap.has(id)) {
+      const parsed = snapshotRowToSong(id, r.song_type, r.song_snapshot, catalogById);
+      if (parsed) snapshotMap.set(id, parsed);
+    }
+  }
+
+  // Hydrate missing JioSaavn seeds via batch ID lookup when no snapshot was stored.
+  const orderedIds = [...new Set([...result.recentPlayedIds, ...result.favSet])].slice(0, 24);
+  const missingJioIds = orderedIds.filter((id) => !snapshotMap.has(id) && isJioSaavnId(id));
+  if (missingJioIds.length) {
+    const fetched = await fetchJioSongsByIds(missingJioIds).catch(() => []);
+    for (const s of fetched) snapshotMap.set(String(s.id), s);
+  }
+
+  for (const id of orderedIds) {
+    if (result.negativeIds.has(id) && !result.favSet.has(id)) continue;
+    const base = snapshotMap.get(id);
+    if (!base) continue;
+    const rIdx = recentOrder.has(id) ? recentOrder.get(id) : 10;
+    const isFav = result.favSet.has(id);
+    const sessionPlay = session && session.plays.get(id);
+    const repeatBoost = sessionPlay ? Math.min(0.6, 0.2 * sessionPlay.count + (sessionPlay.completed ? 0.3 : 0)) : 0;
+    const baseDecay = Math.pow(0.88, rIdx);
+    // Long-term favorites keep a healthy weight floor even if outside the latest plays.
+    const rawWeight = (isFav ? Math.max(baseDecay * 1.5, 0.72) : baseDecay) + repeatBoost;
+    result.allSeeds.push(Object.assign({}, base, { isFavorite: isFav, weight: rawWeight }));
+  }
+
+  if (session) {
+    for (const [sid, info] of session.plays) {
+      if (!info || !info.song || result.negativeIds.has(sid)) continue;
+      if (!result.allSeeds.some((x) => String(x.id) === sid)) {
+        result.allSeeds.push(Object.assign({}, info.song, {
+          isFavorite: result.favSet.has(sid),
+          weight: 1.0 + Math.min(0.5, 0.15 * info.count)
+        }));
+      }
+    }
+  }
+
+  result.allSeeds.sort((a, b) => (b.weight || 1) - (a.weight || 1));
+  return result;
 }
 
-function rankStrings(values, q, n) {
-  return values
-    .map((v) => ({ v, score: scoreSearchRow({ title: v }, q) }))
-    .filter((x) => x.score > 0)
-    .sort((a, b) => b.score - a.score)
-    .slice(0, n)
-    .map((x) => x.v);
-}
-
-// -------- Collaborative (ALS) helpers (Phase C) --------
+// -------- Collaborative (ALS) + IUF Similar-Listeners helpers --------
 
 // Builds / refreshes the global implicit-ALS model from everyone's
-// recently_played (30-day) + favorites. Returns null when there isn't enough
-// signal (<50 interactions) or on any Supabase error — callers fall back to
-// hybrid/popular rails, so recs degrade gracefully instead of failing.
+// recently_played (30-day, recency-decayed) + favorites. Single-flight locked
+// to prevent concurrent stampedes when cache expires.
 async function getCollabModel() {
   if (!SUPABASE_URL || !SUPABASE_SERVICE_KEY) return null;
   if (collabCache.model && Date.now() - collabCache.at < COLLAB_CACHE_TTL_MS) return collabCache.model;
-  try {
-    const since = new Date(Date.now() - 30 * 86400000).toISOString();
-    const [recent, favs] = await Promise.all([
-      supabaseGet(`recently_played?select=user_id,song_id&played_at=gte.${encodeURIComponent(since)}&limit=8000`),
-      supabaseGet(`favorites?select=user_id,song_id&limit=8000`)
-    ]);
-    const interactions = [];
-    for (const r of recent) if (r.user_id && r.song_id) interactions.push({ userId: r.user_id, itemId: r.song_id, value: 1 });
-    for (const r of favs) if (r.user_id && r.song_id) interactions.push({ userId: r.user_id, itemId: r.song_id, value: 2 });
-    let model = null;
-    if (interactions.length >= 50) {
-      const t0 = Date.now();
-      const fitted = new collabRec.ImplicitRecommender({ factors: 8, iterations: 12, alpha: 40, lambda: 0.1 }).fit(interactions);
-      if (fitted.userFactors) {
-        model = fitted;
-        console.log(`[collab] ALS fit ${interactions.length} interactions -> ${fitted.usersCount} users / ${fitted.itemsCount} items in ${Date.now() - t0}ms`);
-      } else {
-        console.log(`[collab] ALS fit skipped (degenerate matrix from ${interactions.length} interactions)`);
+  if (collabInFlight) return collabInFlight;
+
+  collabInFlight = (async () => {
+    try {
+      const now = Date.now();
+      const since = new Date(now - 30 * 86400000).toISOString();
+      const [recent, favs] = await Promise.all([
+        supabaseGet(`recently_played?select=user_id,song_id,played_at&played_at=gte.${encodeURIComponent(since)}&limit=8000`),
+        supabaseGet(`favorites?select=user_id,song_id&limit=8000`)
+      ]);
+      const interactions = [];
+      for (const r of recent) {
+        if (!r.user_id || !r.song_id) continue;
+        const ageDays = r.played_at ? Math.max(0, (now - Date.parse(r.played_at)) / 86400000) : 7;
+        const decay = 0.4 + 0.8 * Math.exp(-(Number.isFinite(ageDays) ? ageDays : 7) / 14);
+        interactions.push({ userId: r.user_id, itemId: r.song_id, value: decay });
       }
-    } else {
-      console.log(`[collab] not enough interactions (${interactions.length}) to fit ALS model`);
+      for (const r of favs) {
+        if (r.user_id && r.song_id) interactions.push({ userId: r.user_id, itemId: r.song_id, value: 2.2 });
+      }
+      let model = null;
+      if (interactions.length >= 50) {
+        const t0 = Date.now();
+        const fitted = new collabRec.ImplicitRecommender({
+          factors: 8,
+          iterations: 14,
+          alpha: 40,
+          lambda: 0.1
+        }).fit(interactions);
+        if (fitted.userFactors) {
+          model = fitted;
+          console.log(`[collab] ALS fit ${interactions.length} interactions -> ${fitted.usersCount} users / ${fitted.itemsCount} items in ${Date.now() - t0}ms`);
+        } else {
+          console.log(`[collab] ALS fit skipped (degenerate matrix from ${interactions.length} interactions)`);
+        }
+      } else {
+        console.log(`[collab] not enough interactions (${interactions.length}) to fit ALS model`);
+      }
+      collabCache.at = Date.now();
+      collabCache.model = model;
+      return model;
+    } catch (err) {
+      console.log('[collab] fit error: ' + err.message);
+      collabCache.at = Date.now();
+      collabCache.model = null;
+      return null;
+    } finally {
+      collabInFlight = null;
     }
-    collabCache.at = Date.now();
-    collabCache.model = model;
-    return model;
-  } catch (err) {
-    console.log('[collab] fit error: ' + err.message);
-    collabCache.at = Date.now();
-    collabCache.model = null;
-    return null;
-  }
+  })();
+  return collabInFlight;
 }
 
-// Jaccard similar-listeners rail: users who shared >=2 favorites with the
-// current user vote on what to surface next. Returns up to n library songs.
+// Inverse-User-Frequency (IUF) weighted cosine similar-listeners rail:
+// sharing niche favorites counts more than sharing generic top hits, and each
+// candidate song accumulates weighted votes across matching listeners.
 async function getSimilarListenersRecs(uid, byId, n) {
   if (!SUPABASE_URL || !SUPABASE_SERVICE_KEY) return [];
   const rows = await supabaseGet(`favorites?select=user_id,song_id&limit=8000`);
   const perUser = new Map();
+  const itemFreq = new Map();
   for (const r of rows) {
     if (!r.user_id || !r.song_id) continue;
-    if (!perUser.has(r.user_id)) perUser.set(r.user_id, []);
-    perUser.get(r.user_id).push(String(r.song_id));
+    const u = String(r.user_id);
+    const s = String(r.song_id);
+    if (!perUser.has(u)) perUser.set(u, new Set());
+    const set = perUser.get(u);
+    if (!set.has(s)) {
+      set.add(s);
+      itemFreq.set(s, (itemFreq.get(s) || 0) + 1);
+    }
   }
   const mine = perUser.get(uid);
-  if (!mine || mine.length < 2) return [];
-  const mySet = new Set(mine);
-  const myUnion = new Set(mine);
-  const candidates = [];
+  if (!mine || mine.size < 2) return [];
+
+  const iuf = (id) => 1 / Math.log1p(itemFreq.get(id) || 1);
+  let myNormSq = 0;
+  for (const s of mine) {
+    const w = iuf(s);
+    myNormSq += w * w;
+  }
+  const myNorm = Math.sqrt(myNormSq) || 1;
+
+  const neighbors = [];
   for (const [other, songs] of perUser) {
     if (other === uid) continue;
+    let dot = 0;
     let inter = 0;
-    for (const s of songs) if (mySet.has(s)) inter++;
-    if (inter < 2) continue;
-    const union = new Set(songs);
-    for (const s of mine) union.add(s);
-    const jac = inter / (union.size || 1);
-    if (jac >= 0.12) candidates.push({ other, jac, songs });
-  }
-  candidates.sort((a, b) => b.jac - a.jac);
-  const recs = [];
-  const seen = new Set();
-  const perArtist = new Map();
-  for (const c of candidates.slice(0, 6)) {
-    for (const id of c.songs) {
-      if (recs.length >= n) break;
-      if (mySet.has(id) || seen.has(id)) continue;
-      const row = byId.get(id);
-      if (!row) continue;
-      const aKey = String(row.artist || '?').toLowerCase();
-      if ((perArtist.get(aKey) || 0) >= 3) continue;
-      perArtist.set(aKey, (perArtist.get(aKey) || 0) + 1);
-      seen.add(id);
-      recs.push(row);
+    let otherNormSq = 0;
+    for (const s of songs) {
+      const w = iuf(s);
+      otherNormSq += w * w;
+      if (mine.has(s)) {
+        dot += w * w;
+        inter++;
+      }
     }
+    if (inter < 2) continue;
+    const sim = dot / (myNorm * (Math.sqrt(otherNormSq) || 1));
+    if (sim >= 0.08) neighbors.push({ sim, songs });
+  }
+  neighbors.sort((a, b) => b.sim - a.sim);
+
+  const itemVotes = new Map();
+  for (const nb of neighbors.slice(0, 12)) {
+    for (const id of nb.songs) {
+      if (mine.has(id) || !byId.has(id)) continue;
+      itemVotes.set(id, (itemVotes.get(id) || 0) + nb.sim * Math.sqrt(iuf(id)));
+    }
+  }
+
+  const ranked = [...itemVotes.entries()].sort((a, b) => b[1] - a[1]);
+  const recs = [];
+  const perArtist = new Map();
+  for (const [id] of ranked) {
     if (recs.length >= n) break;
+    const row = byId.get(id);
+    if (!row) continue;
+    const aKey = String(row.artist || '?').toLowerCase();
+    if ((perArtist.get(aKey) || 0) >= 3) continue;
+    perArtist.set(aKey, (perArtist.get(aKey) || 0) + 1);
+    recs.push(row);
   }
   return recs.map(toClientSong);
 }
@@ -682,6 +901,29 @@ app.post('/api/push/join', async (req, res) => {
   }
 });
 
+app.post('/api/device-tokens', async (req, res) => {
+  try {
+    if (!requireSupabase(res)) return;
+    const actor = await resolveActor(req, req.body || {});
+    const { token } = req.body || {};
+    if (!actor || !token || typeof token !== 'string') {
+      return res.status(400).json({ error: 'user_id and token are required.' });
+    }
+    const existing = await supabaseGet(
+      `device_tokens?select=id&user_id=eq.${encodeURIComponent(actor)}&token=eq.${encodeURIComponent(token)}&limit=1`
+    );
+    if (!Array.isArray(existing) || existing.length === 0) {
+      const ins = await supabaseReq('POST', 'device_tokens', { user_id: actor, token }, { prefer: 'return=minimal' });
+      if (!ins.ok) {
+        return res.status(ins.status || 500).json({ error: (ins.body && ins.body.message) || 'Could not save device token.' });
+      }
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // ---------- Home feed + Search recommendations ----------
 
 /**
@@ -720,16 +962,24 @@ app.get('/api/home', async (req, res) => {
     for (const r of recentGlobal) popCounts.set(String(r.song_id), (popCounts.get(String(r.song_id)) || 0) + 1);
 
     const rails = [];
-    let seeds = [];
+    const recentDisplaySeeds = [];
+    const hybridSeeds = [];
     let recentlyPlayedIds = [];
     const favSet = new Set();
+    const userItemWeights = new Map();
 
     if (uid) {
-      // Fetch up to 100 of the user's recent plays: the first 6 (playable in
-      // the library) are "seeds", the full set feeds the hybrid novelty blend.
-      const seedRows = await supabaseGet(
-        `recently_played?select=song_id&user_id=eq.${encodeURIComponent(uid)}&order=played_at.desc&limit=100`
-      );
+      // Fetch up to 100 of the user's recent plays + favorites in parallel.
+      const [seedRows, favRows] = await Promise.all([
+        supabaseGet(
+          `recently_played?select=song_id&user_id=eq.${encodeURIComponent(uid)}&order=played_at.desc&limit=100`
+        ),
+        supabaseGet(`favorites?select=song_id&user_id=eq.${encodeURIComponent(uid)}`).catch(() => [])
+      ]);
+      for (const r of favRows) {
+        if (r.song_id != null) favSet.add(String(r.song_id));
+      }
+
       const seen = new Set();
       for (const r of seedRows) {
         const id = String(r.song_id);
@@ -737,26 +987,54 @@ app.get('/api/home', async (req, res) => {
         seen.add(id);
         recentlyPlayedIds.push(id);
         const s = byId.get(id);
-        if (s && seeds.length < 6) seeds.push(s);
+        if (s && recentDisplaySeeds.length < 6) {
+          recentDisplaySeeds.push(s);
+          const idx = hybridSeeds.length;
+          const isFav = favSet.has(id);
+          hybridSeeds.push(Object.assign({}, s, {
+            isFavorite: isFav,
+            weight: Math.pow(0.88, idx) * (isFav ? 1.5 : 1.0)
+          }));
+        }
+        userItemWeights.set(id, (userItemWeights.get(id) || 0) + 1);
       }
-      try {
-        const favRows = await supabaseGet(`favorites?select=song_id&user_id=eq.${encodeURIComponent(uid)}`);
-        for (const r of favRows) favSet.add(String(r.song_id));
-      } catch (err) { /* favorites are optional — continue without them */ }
+
+      // Add up to 3 long-term favorites not in the recent 6 to anchor taste.
+      for (const fid of favSet) {
+        userItemWeights.set(fid, (userItemWeights.get(fid) || 0) + 2.2);
+        if (hybridSeeds.length < 9 && !hybridSeeds.some((x) => String(x.id) === fid)) {
+          const s = byId.get(fid);
+          if (s) hybridSeeds.push(Object.assign({}, s, { isFavorite: true, weight: 1.35 }));
+        }
+      }
     }
 
-    if (seeds.length) {
-      rails.push({ id: 'recent', title: 'Recently played', items: seeds.map(toClientSong) });
+    if (recentDisplaySeeds.length) {
+      rails.push({ id: 'recent', title: 'Recently played', items: recentDisplaySeeds.map(toClientSong) });
     }
 
-    if (uid && seeds.length) {
+    const model = uid ? await getCollabModel() : null;
+    let collabRecs = [];
+    if (uid && model) {
+      collabRecs = model.userRecs(uid, 60, recentlyPlayedIds);
+      if (!collabRecs.length && userItemWeights.size) {
+        collabRecs = model.foldInUser(userItemWeights, 60, recentlyPlayedIds);
+      }
+    }
+
+    if (uid && hybridSeeds.length) {
       const pool = catalog.map((s) => {
         const id = String(s.id);
         return Object.assign({}, s, { playCount: (popCounts.get(id) || 0) + (favSet.has(id) ? 1 : 0) });
       });
-      const recs = hybridRec.recommend(seeds, pool, { limit: 12, recentlyPlayedIds });
+      const collabScores = new Map(collabRecs.map((r) => [r.id, r.score]));
+      const recs = hybridRec.recommend(hybridSeeds, pool, {
+        limit: 12,
+        recentlyPlayedIds,
+        collabScores
+      });
       if (recs.length) {
-        const names = seeds.slice(0, 3).map((x) => x.title).filter(Boolean);
+        const names = recentDisplaySeeds.slice(0, 3).map((x) => x.title).filter(Boolean);
         const reason = names.length
           ? 'Because you played "' + names[0] + '"' + (names.length > 1 ? ' +' + (names.length - 1) + ' more' : '')
           : 'Made for you';
@@ -764,17 +1042,20 @@ app.get('/api/home', async (req, res) => {
           id: 'made',
           title: 'Made for you',
           reason,
-          items: recs.map((r) => ({ ...toClientSong(r.song), match: Math.round(r.score * 100), why: whyTag(r.song, seeds) }))
+          items: recs.map((r) => ({
+            ...toClientSong(r.song),
+            match: Math.min(100, Math.round(r.score * 100)),
+            why: r.why || whyTag(r.song, hybridSeeds)
+          }))
         });
       }
     }
 
-    // ---- Collaborative + Jaccard rails (Phase C) ----
+    // ---- Collaborative + IUF Similar-Listeners rails ----
     if (uid) {
-      const model = await getCollabModel();
-      if (model) {
-        const collabIds = model.userRecs(uid, 12, recentlyPlayedIds);
-        const items = collabIds
+      if (collabRecs.length) {
+        const items = collabRecs
+          .slice(0, 12)
           .map((r) => byId.get(r.id))
           .filter(Boolean)
           .map(toClientSong);
@@ -805,35 +1086,64 @@ app.get('/api/home', async (req, res) => {
 
 /**
  * GET /api/search/suggest?q=
- * Typeahead: token-prefix/edit-tolerance row scoring over the in-memory catalog
- * (songs / artists / albums / genres) + ranked search_history suggestions.
- * Cached 30 s per (normalized) query so keystrokes stay cheap.
+ * Live Spotify-style typeahead: merges JioSaavn global search (songs, artists,
+ * albums, playlists, topQuery), local library catalog, and search_history.
+ * Cached 30 s per normalized query while staying backward compatible.
  */
 app.get('/api/search/suggest', async (req, res) => {
   try {
     const raw = String(req.query.q || '').trim().slice(0, 60);
-    if (!raw) return res.json({ queries: [], songs: [], artists: [], albums: [], genres: [] });
+    if (!raw) {
+      return res.json({
+        queries: [],
+        songs: [],
+        artists: [],
+        albums: [],
+        genres: [],
+        topResult: null,
+        artistItems: [],
+        albumItems: [],
+        playlistItems: []
+      });
+    }
 
-    const cacheKey = 'sug:' + normalizeText(raw);
+    const cacheKey = 'sug2:' + normalizeText(raw);
     const cached = suggestCache.get(cacheKey);
     if (cached) return res.json(cached);
 
     const norm = normalizeText(raw);
-    const catalog = await loadCatalog();
+    const [catalog, jioAll, jioSongsRaw] = await Promise.all([
+      loadCatalog().catch(() => []),
+      jiosaavnSearchAll(raw).catch(() => null),
+      jiosaavnSearchSongs(raw, 6).catch(() => [])
+    ]);
 
-    // ---- Songs / artists / albums / genres via token scoring ----
-    const songRows = catalog
+    const libScored = (catalog || [])
       .map((s) => ({ s, score: scoreSearchRow(s, norm) }))
       .filter((x) => x.score > 0)
       .sort((a, b) => b.score - a.score)
       .slice(0, 6)
-      .map((x) => x.s);
-    const songs = songRows.map(toClientSong);
+      .map((x) => toClientHybridSong(x.s));
 
-    const artistSet = new Set();
-    const albumSet = new Set();
+    const jioSongs = Array.isArray(jioSongsRaw)
+      ? jioSongsRaw.map(jiosaavnToSong).filter((s) => s.file).map(toClientHybridSong)
+      : [];
+    const songs = rankSearchSongs([...jioSongs, ...libScored], raw, null, 8);
+
+    const artistItems = (jioAll && jioAll.artists && Array.isArray(jioAll.artists.results))
+      ? jioAll.artists.results.map(mapSearchArtist).filter(Boolean).slice(0, 4)
+      : [];
+    const albumItems = (jioAll && jioAll.albums && Array.isArray(jioAll.albums.results))
+      ? jioAll.albums.results.map(mapSearchAlbum).filter(Boolean).slice(0, 4)
+      : [];
+    const playlistItems = (jioAll && jioAll.playlists && Array.isArray(jioAll.playlists.results))
+      ? jioAll.playlists.results.map(mapSearchPlaylist).filter(Boolean).slice(0, 4)
+      : [];
+
+    const artistSet = new Set(artistItems.map((a) => a.title));
+    const albumSet = new Set(albumItems.map((a) => a.title));
     const genreCount = new Map();
-    for (const s of songRows) {
+    for (const s of [...jioSongs, ...libScored]) {
       for (const a of artistList(s)) artistSet.add(a);
       if (s.album) albumSet.add(s.album);
       for (const g of String(s.genre || '').split(/[,;/\s]+/)) {
@@ -852,7 +1162,6 @@ app.get('/api/search/suggest', async (req, res) => {
     let queries = new Map();
     if (SUPABASE_URL && SUPABASE_SERVICE_KEY) {
       try {
-        // PostgREST: `*` is the LIKE wildcard -> prefix match.
         const rows = await supabaseGet(
           `search_history?select=query&query=ilike.${encodeURIComponent(raw)}*&limit=500`
         );
@@ -862,7 +1171,6 @@ app.get('/api/search/suggest', async (req, res) => {
         }
       } catch (err) { /* history optional */ }
       if (!queries.size) {
-        // No exact prefix matches: roll recent history and typo-match in memory.
         try {
           const fallback = await supabaseGet(`search_history?select=query&order=searched_at.desc&limit=2000`);
           const m = new Map();
@@ -878,15 +1186,25 @@ app.get('/api/search/suggest', async (req, res) => {
     for (const [key, count] of queries) {
       const kn = normalizeText(key);
       if (kn === norm) continue;
-      const matches = tokensMatch(kn, norm);
-      if (matches) {
+      if (tokensMatch(kn, norm)) {
         suggestions.push({ q: key, count });
         if (suggestions.length >= 40) break;
       }
     }
     suggestions.sort((a, b) => b.count - a.count);
 
-    const payload = { queries: suggestions.slice(0, 5), songs, artists, albums, genres };
+    const topResult = pickTopResult(raw, songs, artistItems, albumItems, playlistItems);
+    const payload = {
+      queries: suggestions.slice(0, 5),
+      songs,
+      artists,
+      albums,
+      genres,
+      topResult,
+      artistItems,
+      albumItems,
+      playlistItems
+    };
     suggestCache.set(cacheKey, payload, SUGGEST_CACHE_TTL_MS);
     res.json(payload);
   } catch (err) {
@@ -894,25 +1212,11 @@ app.get('/api/search/suggest', async (req, res) => {
   }
 });
 
-// Does a normalized candidate ("hindi hits") match the typed tokens?
-// Any token must be a prefix of the candidate, a prefix of any candidate word,
-// contained in it, or within 1 edit of a candidate word's start.
-function tokensMatch(candidate, typed) {
-  const toks = typed.split(/\s+/).filter((t) => t.length > 1);
-  if (!toks.length) return true;
-  const words = candidate.split(/\s+/);
-  return toks.some(
-    (t) => candidate.startsWith(t) ||
-           candidate.includes(t) ||
-           words.some((w) => w.startsWith(t) || levenshtein(t, w.slice(0, t.length)) <= 1)
-  );
-}
-
 /**
  * GET /api/search/recommendations?uid=
- * Chips under the search bar: hot searches (14-day window, grouped) +
- * personalized (distinct artists from the user's last 20 plays, + recent own
- * queries). Cached 5 min.
+ * Search landing chips: hot searches (14-day grouped), personalized artists
+ * hydrated from BOTH JioSaavn + library recent plays & favorites, own recent
+ * queries, and browsable mood/language categories. Cached 5 min.
  */
 app.get('/api/search/recommendations', async (req, res) => {
   try {
@@ -933,24 +1237,17 @@ app.get('/api/search/recommendations', async (req, res) => {
           const k = String(r.query || '').trim();
           if (k) m.set(k, (m.get(k) || 0) + 1);
         }
-        // Fuzzy-group typos / case / accents so "arijit singh" and "airjit sing"
-        // collapse into one chip.
         hotSearches = fuseHotSearches([...m.entries()]).slice(0, 6).map((x) => x.query);
       } catch (err) { /* history is optional */ }
     }
 
     const personalized = [];
+    const recentQueries = [];
     if (uid) {
       try {
-        const rows = await supabaseGet(
-          `recently_played?select=song_id&user_id=eq.${encodeURIComponent(uid)}&order=played_at.desc&limit=20`
-        );
-        const catalog = await loadCatalog();
-        const byId = new Map(catalog.map((s) => [String(s.id), s]));
+        const signals = await hydrateUserSignals(uid);
         const seen = new Set();
-        for (const r of rows) {
-          const s = byId.get(String(r.song_id));
-          if (!s) continue;
+        for (const s of signals.allSeeds) {
           for (const a of artistList(s)) {
             const k = a.toLowerCase();
             if (!seen.has(k)) { seen.add(k); personalized.push(a); }
@@ -959,21 +1256,129 @@ app.get('/api/search/recommendations', async (req, res) => {
           if (personalized.length >= 6) break;
         }
       } catch (err) { /* ignore */ }
-      try {
-        const mine = await supabaseGet(
-          `search_history?select=query&user_id=eq.${encodeURIComponent(uid)}&order=searched_at.desc&limit=3`
-        );
-        for (const r of mine) {
-          const k = String(r.query || '').trim();
-          if (k && !personalized.includes(k)) personalized.push(k);
-          if (personalized.length >= 6) break;
-        }
-      } catch (err) { /* ignore */ }
+      if (SUPABASE_URL && SUPABASE_SERVICE_KEY) {
+        try {
+          const mine = await supabaseGet(
+            `search_history?select=query&user_id=eq.${encodeURIComponent(uid)}&order=searched_at.desc&limit=15`
+          );
+          const seenQ = new Set();
+          for (const r of mine) {
+            const k = String(r.query || '').trim();
+            const kn = normalizeText(k);
+            if (k && !seenQ.has(kn)) {
+              seenQ.add(kn);
+              recentQueries.push(k);
+            }
+            if (recentQueries.length >= 6) break;
+          }
+        } catch (err) { /* ignore */ }
+      }
     }
 
-    const payload = { hotSearches, personalized };
+    const payload = {
+      hotSearches,
+      personalized,
+      recentQueries,
+      categories: BROWSE_CATEGORIES
+    };
     recCache.set(cacheKey, payload);
     res.json(payload);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+/**
+ * GET /api/search/all?query=&uid=&limit=
+ * Unified Spotify-style search returning Top Result, taste re-ranked Songs
+ * (JioSaavn + library), Artists, Albums, and Playlists.
+ */
+app.get('/api/search/all', async (req, res) => {
+  try {
+    const query = String(req.query.query || req.query.q || '').trim().slice(0, 80);
+    const uid = sanitizeUid(req.query.uid);
+    const limit = Math.min(Number(req.query.limit) || 20, 40);
+    if (!query) {
+      return res.json({ topResult: null, songs: [], artists: [], albums: [], playlists: [] });
+    }
+
+    const [jioAll, jioSongsRaw, catalog, signals] = await Promise.all([
+      jiosaavnSearchAll(query).catch(() => null),
+      jiosaavnSearchSongs(query, Math.min(limit, 24)).catch(() => []),
+      loadCatalog().catch(() => []),
+      uid ? hydrateUserSignals(uid).catch(() => null) : Promise.resolve(null)
+    ]);
+
+    const libMatches = (catalog || [])
+      .map((s) => ({ s, score: scoreSearchRow(s, query) }))
+      .filter((x) => x.score > 1.5)
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 8)
+      .map((x) => toClientHybridSong(x.s));
+
+    const jioSongs = Array.isArray(jioSongsRaw)
+      ? jioSongsRaw.map((raw) => {
+          const mapped = jiosaavnToSong(raw);
+          if (mapped && mapped.id && mapped.file) {
+            jioSongCache.set(String(mapped.id), mapped, JIO_SONG_CACHE_TTL_MS);
+          }
+          return mapped;
+        }).filter((s) => s.file).map(toClientHybridSong)
+      : [];
+
+    const taste = signals
+      ? buildUserTasteProfile(signals.allSeeds, signals.negativeIds, signals.negativeArtists)
+      : null;
+
+    const songs = rankSearchSongs([...jioSongs, ...libMatches], query, taste, limit);
+    const artists = (jioAll && jioAll.artists && Array.isArray(jioAll.artists.results))
+      ? jioAll.artists.results.map(mapSearchArtist).filter(Boolean).slice(0, 10)
+      : [];
+    const albums = (jioAll && jioAll.albums && Array.isArray(jioAll.albums.results))
+      ? jioAll.albums.results.map(mapSearchAlbum).filter(Boolean).slice(0, 10)
+      : [];
+    const playlists = (jioAll && jioAll.playlists && Array.isArray(jioAll.playlists.results))
+      ? jioAll.playlists.results.map(mapSearchPlaylist).filter(Boolean).slice(0, 10)
+      : [];
+    const topResult = pickTopResult(query, songs, artists, albums, playlists);
+
+    res.json({ topResult, songs, artists, albums, playlists });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+/**
+ * GET /api/search/songs?query=&limit=&uid=
+ * Re-ranks JioSaavn song results with lexical + user taste affinity when `uid`
+ * is provided, while keeping the upstream `{ success, data: { total, results } }` contract.
+ */
+app.get('/api/search/songs', async (req, res) => {
+  try {
+    const query = String(req.query.query || '').trim();
+    if (!query) return res.json({ success: true, data: { total: 0, results: [] } });
+    const limit = Math.min(Number(req.query.limit) || 20, 40);
+    const uid = sanitizeUid(req.query.uid);
+    const [rawResults, signals] = await Promise.all([
+      jiosaavnSearchSongs(query, limit),
+      uid ? hydrateUserSignals(uid).catch(() => null) : Promise.resolve(null)
+    ]);
+
+    let ordered = rawResults;
+    if (Array.isArray(rawResults) && rawResults.length > 1) {
+      const taste = signals
+        ? buildUserTasteProfile(signals.allSeeds, signals.negativeIds, signals.negativeArtists)
+        : null;
+      const byId = new Map(rawResults.map((r) => [String(r.id), r]));
+      const mapped = rawResults.map(jiosaavnToSong);
+      const ranked = rankSearchSongs(mapped, query, taste, limit);
+      const rankedIds = new Set(ranked.map((s) => String(s.id)));
+      ordered = [
+        ...ranked.map((s) => byId.get(String(s.id))).filter(Boolean),
+        ...rawResults.filter((r) => !rankedIds.has(String(r.id)))
+      ];
+    }
+    res.json({ success: true, data: { total: ordered.length, results: ordered } });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -987,6 +1392,8 @@ app.get('/api/cache/stats', (req, res) => {
   res.json({
     recCache: recCache.stats(),
     suggestCache: suggestCache.stats(),
+    jioSongCache: jioSongCache.stats(),
+    sessionSignals: sessionSignalsCache.stats(),
     collab: {
       loaded: !!collabCache.model,
       users: collabCache.model ? collabCache.model.usersCount : 0,
@@ -999,21 +1406,115 @@ app.get('/api/cache/stats', (req, res) => {
 
 /**
  * POST /api/events/search
- * Fire-and-forget query log -> search_history (best effort, failures ignored).
+ * Log executed search -> search_history and invalidate user search recs cache.
  */
 app.post('/api/events/search', async (req, res) => {
   try {
     const rawQuery = String((req.body || {}).query || '').trim().slice(0, 60);
     if (!rawQuery) return res.status(400).json({ error: 'query is required' });
 
-    const rawUid = String((req.body || {}).user_id || '').trim();
-    const user_id = rawUid && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(rawUid) ? rawUid : null;
-
+    const user_id = await resolveActor(req, req.body || {});
     if (SUPABASE_URL && SUPABASE_SERVICE_KEY) {
       try {
         await supabasePost('search_history', { user_id, query: rawQuery });
-      } catch (err) { /* best effort — client has already swallowed */ }
+      } catch (err) { /* best effort */ }
     }
+    if (user_id) recCache.delete('recs:' + user_id);
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+/**
+ * DELETE /api/events/search?uid=&query=
+ * Remove a recent search entry (or all user recent searches if query omitted).
+ */
+app.delete('/api/events/search', async (req, res) => {
+  try {
+    if (!requireSupabase(res)) return;
+    const actor = await resolveActor(req, req.body || { user_id: req.query.uid });
+    if (!actor) return res.status(400).json({ error: 'user_id is required' });
+    const q = String(req.query.query || (req.body && req.body.query) || '').trim();
+    let filter = `search_history?user_id=eq.${encodeURIComponent(actor)}`;
+    if (q) filter += `&query=eq.${encodeURIComponent(q)}`;
+    await supabaseReq('DELETE', filter);
+    recCache.delete('recs:' + actor);
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+/**
+ * POST /api/events/play
+ * Implicit engagement telemetry (`play`, `complete`, `skip`) so skips demote
+ * undesired tracks via negative seeds and completions/repeats strengthen taste.
+ */
+app.post('/api/events/play', async (req, res) => {
+  try {
+    const body = req.body || {};
+    const actor = await resolveActor(req, body);
+    const songId = body.song_id != null ? String(body.song_id).trim() : '';
+    const eventType = String(body.event_type || body.event || 'play').toLowerCase();
+    const songType = String(body.song_type || (isJioSaavnId(songId) ? 'jiosaavn' : 'library'));
+    const listenedMs = Math.max(0, Math.round(Number(body.listened_ms) || 0));
+    const durationMs = Math.max(0, Math.round(Number(body.duration_ms) || 0));
+    if (!actor || !songId || !['play', 'complete', 'skip'].includes(eventType)) {
+      return res.status(400).json({ error: 'user_id, song_id, and valid event_type are required' });
+    }
+
+    const state = getOrCreateSessionSignals(actor);
+    const parsedSnap = snapshotRowToSong(songId, songType, body.song_snapshot, new Map());
+
+    if (eventType === 'skip') {
+      const prev = state.skips.get(songId) || { song: parsedSnap, count: 0, at: 0 };
+      state.skips.set(songId, { song: parsedSnap || prev.song, count: prev.count + 1, at: Date.now() });
+      if (parsedSnap) {
+        for (const a of artistList(parsedSnap)) {
+          const ak = normalizeText(a);
+          if (ak) state.skippedArtists.set(ak, (state.skippedArtists.get(ak) || 0) + 1);
+        }
+      }
+      recCache.delete('jhome:' + actor);
+    } else {
+      state.skips.delete(songId);
+      const prev = state.plays.get(songId) || { song: parsedSnap, count: 0, completed: false, lastAt: 0 };
+      state.plays.set(songId, {
+        song: parsedSnap || prev.song,
+        count: prev.count + 1,
+        completed: prev.completed || eventType === 'complete',
+        lastAt: Date.now()
+      });
+    }
+
+    if (SUPABASE_URL && SUPABASE_SERVICE_KEY) {
+      if (playbackEventsTableAvailable) {
+        supabasePost('playback_events', {
+          user_id: actor,
+          song_id: songId,
+          song_type: songType,
+          event_type: eventType,
+          listened_ms: listenedMs,
+          duration_ms: durationMs
+        }).catch((err) => {
+          if (/42P01|playback_events/i.test(String(err && err.message))) {
+            playbackEventsTableAvailable = false;
+          }
+        });
+      }
+      if (eventType === 'play' || eventType === 'complete') {
+        supabaseReq('POST', 'recently_played?on_conflict=user_id,song_id', {
+          user_id: actor,
+          song_id: songId,
+          song_type: songType,
+          song_snapshot: body.song_snapshot || null,
+          played_at: new Date().toISOString()
+        }, { prefer: 'resolution=merge-duplicates,return=minimal' }).catch(() => {});
+        invalidateUserRecs(actor);
+      }
+    }
+
     res.json({ ok: true });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -1086,14 +1587,78 @@ function jiosaavnToSong(s) {
   };
 }
 
+async function jiosaavnSearchAll(query) {
+  const body = await jiosaavnRequest('/api/search?query=' + encodeURIComponent(query));
+  return (body && body.data) ? body.data : null;
+}
+
 async function jiosaavnSearchSongs(query, limit) {
   const body = await jiosaavnRequest('/api/search/songs?query=' + encodeURIComponent(query) + '&limit=' + (limit || 10));
   return (body.data && Array.isArray(body.data.results)) ? body.data.results : [];
 }
 
+async function jiosaavnSongSuggestions(songId, limit = 10) {
+  const body = await jiosaavnRequest('/api/songs/' + encodeURIComponent(songId) + '/suggestions?limit=' + limit);
+  return Array.isArray(body.data) ? body.data : [];
+}
+
+async function parallelLimit(items, concurrency, fn) {
+  const results = new Array(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const idx = next++;
+      try {
+        results[idx] = await fn(items[idx], idx);
+      } catch (err) {
+        results[idx] = null;
+      }
+    }
+  };
+  const workers = Array.from({ length: Math.min(concurrency, items.length) }, worker);
+  await Promise.all(workers);
+  return results;
+}
+
+async function fetchJioSongsByIds(ids) {
+  const out = [];
+  const missing = [];
+  for (const rawId of ids) {
+    const id = String(rawId || '');
+    if (!id) continue;
+    const cached = jioSongCache.get(id);
+    if (cached) {
+      if (cached.file) out.push(cached);
+    } else {
+      missing.push(id);
+    }
+  }
+  if (missing.length) {
+    const chunks = [];
+    for (let i = 0; i < missing.length; i += 10) chunks.push(missing.slice(i, i + 10));
+    const batches = await parallelLimit(chunks, 4, async (chunk) => {
+      const body = await jiosaavnRequest('/api/songs?ids=' + encodeURIComponent(chunk.join(',')));
+      return Array.isArray(body.data) ? body.data : [];
+    });
+    for (const raws of batches) {
+      if (!Array.isArray(raws)) continue;
+      for (const raw of raws) {
+        const s = jiosaavnToSong(raw);
+        if (s && s.id) {
+          jioSongCache.set(String(s.id), s, JIO_SONG_CACHE_TTL_MS);
+          if (s.file) out.push(s);
+        }
+      }
+    }
+  }
+  return out;
+}
+
 // JioSaavn song tokens are short alphanumeric strings (e.g. "YiVML4Zo");
 // the old Supabase catalog used numeric ids. Only treat non-numeric tokens as seedable.
 function isJioSaavnId(v) { return /^[A-Za-z0-9]{4,12}$/.test(String(v)) && !/^\d+$/.test(String(v)); }
+
+const TRENDING_QUERIES = ['hindi hits', 'english hits', 'pop', 'love songs', 'party', 'punjabi', 'tamil hits', 'retro'];
 
 app.get('/api/jiosaavn/home', async (req, res) => {
   try {
@@ -1102,83 +1667,20 @@ app.get('/api/jiosaavn/home', async (req, res) => {
     const hit = recCache.get(cacheKey);
     if (hit) return res.json(hit);
 
+    const started = Date.now();
     const rails = [];
 
-    // ---------- Gather seeds (user's JioSaavn + library plays/favorites) ----------
-    const jioSeeds = [];
-    const libSeeds = [];
-    let recentPlayedIds = [];
-    if (uid && SUPABASE_URL && SUPABASE_SERVICE_KEY) {
-      try {
-        const [recentRows, favRows] = await Promise.all([
-          supabaseGet(`recently_played?select=song_id&user_id=eq.${encodeURIComponent(uid)}&order=played_at.desc&limit=12`),
-          supabaseGet(`favorites?select=song_id&user_id=eq.${encodeURIComponent(uid)}&limit=100`)
-        ]);
-        // Full history for the hybrid novelty blend (already-played id list).
-        recentPlayedIds = recentRows.map((r) => String(r.song_id));
-        const seedIds = [...new Set([
-          ...recentRows.map((r) => String(r.song_id)),
-          ...favRows.map((r) => String(r.song_id))
-        ])].slice(0, 20);
-        const seenJio = new Set();
-        const seenLib = new Set();
-        for (const id of seedIds) {
-          if (isJioSaavnId(id) && !seenJio.has(id)) {
-            seenJio.add(id);
-            jioSeeds.push(String(id));
-          } else if (!seenLib.has(id)) {
-            seenLib.add(id);
-            libSeeds.push(id);
-          }
-        }
-      } catch (err) { /* personalization optional */ }
-    }
+    // ---------- Gather hydrated seeds + session skips + collaborative weights ----------
+    const [catalog, signals] = await Promise.all([
+      loadCatalog().catch(() => []),
+      uid ? hydrateUserSignals(uid).catch(() => null) : Promise.resolve(null)
+    ]);
+    const allSeeds = (signals && signals.allSeeds) ? signals.allSeeds : [];
+    const negativeSeeds = (signals && signals.negativeSeeds) ? signals.negativeSeeds : [];
+    const recentPlayedIds = (signals && signals.recentPlayedIds) ? signals.recentPlayedIds : [];
+    const userItemWeights = (signals && signals.userItemWeights) ? signals.userItemWeights : new Map();
 
-    // ---------- Enrich JioSaavn seeds (fetch full metadata by IDs) ----------
-    const enrichedJioSeeds = [];
-    if (jioSeeds.length > 0) {
-      try {
-        for (let i = 0; i < jioSeeds.length; i += 10) {
-          const chunk = jioSeeds.slice(i, i + 10);
-          const body = await jiosaavnRequest('/api/songs?ids=' + encodeURIComponent(chunk.join(',')));
-          const raws = (body.data && Array.isArray(body.data)) ? body.data : [];
-          for (const raw of raws) {
-            const s = jiosaavnToSong(raw);
-            if (s && s.file) enrichedJioSeeds.push(s);
-          }
-        }
-      } catch (err) { /* skip un-enrichable seeds */ }
-    }
-
-    // ---------- Enrich library seeds (from in-memory catalog) ----------
-    const enrichedLibSeeds = [];
-    {
-      const catalog = await loadCatalog();
-      const byId = new Map(catalog.map((s) => [String(s.id), s]));
-      for (const id of libSeeds) {
-        const row = byId.get(String(id));
-        if (row) enrichedLibSeeds.push({
-          id: row.id,
-          title: row.title,
-          artist: row.artist,
-          album: row.album || '',
-          duration: Number(row.duration) || 0,
-          genre: row.genre || '',
-          language: row.language || '',
-          year: row.year || '',
-          playCount: Number(row.play_count) || 0,
-          isJioSaavn: false,
-          file: storageUrl('songs', row.file_path),
-          cover: storageUrl('covers', row.cover_path)
-        });
-      }
-    }
-
-    const allSeeds = [...enrichedJioSeeds, ...enrichedLibSeeds];
-
-    // ---------- Build candidate pool from dynamic (seed-driven) + trending queries ----------
-    // Dynamic queries follow the user's seed languages/genres so the pool
-    // actually matches their taste, not just a fixed playlist list.
+    // ---------- Build personalized candidate queries vs decoupled global Trending pool ----------
     const langQuery = {
       hindi: 'hindi hits', tamil: 'tamil hits', telugu: 'telugu hits', punjabi: 'punjabi hits',
       english: 'english hits', bengali: 'bengali hits', marathi: 'marathi hits',
@@ -1194,29 +1696,73 @@ app.get('/api/jiosaavn/home', async (req, res) => {
       const genre = String(sd.genre || '').toLowerCase().trim();
       if (lang && langQuery[lang]) dynamicQueries.push(langQuery[lang]);
       if (genre && genreQuery[genre]) dynamicQueries.push(genreQuery[genre]);
+      const primaryArt = String(sd.artist || '').split(',')[0].trim();
+      if (primaryArt && dynamicQueries.length < 6) dynamicQueries.push(primaryArt);
     }
-    const TRENDING_QUERIES = ['hindi hits', 'english hits', 'pop', 'love songs', 'party', 'punjabi', 'tamil hits', 'retro'];
+    const personalQuerySet = new Set(dynamicQueries);
     const queriesToFetch = [...new Set([...dynamicQueries, ...TRENDING_QUERIES])].slice(0, 14);
+    const suggestionSeedIds = allSeeds
+      .filter((s) => s.isJioSaavn || isJioSaavnId(s.id))
+      .slice(0, 4)
+      .map((s) => String(s.id));
+
+    const [searchBatches, suggestionBatches, model] = await Promise.all([
+      parallelLimit(queriesToFetch, 4, (q) => jiosaavnSearchSongs(q, 14)),
+      parallelLimit(suggestionSeedIds, 3, (sid) => jiosaavnSongSuggestions(sid, 10)),
+      getCollabModel().catch(() => null)
+    ]);
+
     const seen = new Set();
     const candidatePool = [];
-    try {
-      for (const q of queriesToFetch) {
-        const rows = await jiosaavnSearchSongs(q, 14);
-        for (const r of rows) {
-          const s = jiosaavnToSong(r);
-          if (!s.file || seen.has(String(s.id))) continue;
-          seen.add(String(s.id));
-          candidatePool.push(s);
-          if (candidatePool.length >= 200) break;
-        }
-        if (candidatePool.length >= 200) break;
-      }
-    } catch (err) { /* skip */ }
+    const trendingSeen = new Set();
+    const trendingPool = [];
+    const negIdSet = (signals && signals.negativeIds) ? signals.negativeIds : new Set();
 
-    // ---------- Made for you (hybrid scorer) ----------
+    const pushRaw = (raw, intoTrending = false) => {
+      const s = jiosaavnToSong(raw);
+      if (!s.file) return;
+      const sid = String(s.id);
+      jioSongCache.set(sid, s, JIO_SONG_CACHE_TTL_MS);
+      if (intoTrending && !trendingSeen.has(sid) && trendingPool.length < 100) {
+        trendingSeen.add(sid);
+        trendingPool.push(s);
+      }
+      if (!seen.has(sid) && !negIdSet.has(sid) && candidatePool.length < 240) {
+        seen.add(sid);
+        candidatePool.push(s);
+      }
+    };
+    suggestionBatches.forEach((batch) => {
+      if (Array.isArray(batch)) for (const r of batch) pushRaw(r, false);
+    });
+    searchBatches.forEach((batch, idx) => {
+      if (!Array.isArray(batch)) return;
+      const q = queriesToFetch[idx];
+      const isTrendingQuery = TRENDING_QUERIES.includes(q) || !personalQuerySet.has(q);
+      for (const r of batch) pushRaw(r, isTrendingQuery);
+    });
+
+    // ---------- Collaborative scores (for hybrid fusion + Listeners rail) ----------
+    let alsCollabScores = null;
+    if (uid && model) {
+      let userAls = model.userRecs(uid, 60, recentPlayedIds);
+      if (!userAls.length && userItemWeights.size) {
+        userAls = model.foldInUser(userItemWeights, 60, recentPlayedIds);
+      }
+      if (userAls.length) {
+        alsCollabScores = new Map(userAls.map((r) => [r.id, r.score]));
+      }
+    }
+
+    // ---------- Made for you (hybrid scorer + ALS collab fusion + negative seeds + MMR) ----------
     if (allSeeds.length && candidatePool.length) {
       try {
-        const recs = hybridRec.recommend(allSeeds, candidatePool, { limit: 12, recentlyPlayedIds: recentPlayedIds });
+        const recs = hybridRec.recommend(allSeeds, candidatePool, {
+          limit: 12,
+          recentlyPlayedIds: recentPlayedIds,
+          negativeSeeds,
+          collabScores: alsCollabScores
+        });
         if (recs.length) {
           const seedNames = allSeeds.slice(0, 3).map((x) => x.title).filter(Boolean);
           const reason = seedNames.length
@@ -1236,45 +1782,103 @@ app.get('/api/jiosaavn/home', async (req, res) => {
       } catch (err) { /* skip if scoring fails */ }
     }
 
-    // ---------- "Listeners also played" (item-item ALS, Phase C) ----------
-    // Seeds the model on the user's JioSaavn plays and enriches the co-played
-    // ids back into streamable songs via the embedded JioSaavn API.
+    // ---------- Spotify-style cluster Daily Mixes ----------
+    if (allSeeds.length >= 3 && candidatePool.length >= 8) {
+      try {
+        const mixes = hybridRec.buildMixes(allSeeds, candidatePool, {
+          maxMixes: 2,
+          songsPerMix: 12,
+          recentlyPlayedIds: recentPlayedIds,
+          negativeSeeds,
+          collabScores: alsCollabScores
+        });
+        for (const mix of mixes) {
+          rails.push({
+            id: mix.id,
+            title: mix.title,
+            reason: mix.reason,
+            items: mix.recs.map((r) => ({
+              ...toClientHybridSong(r.song),
+              match: Math.min(100, Math.round(r.score * 100)),
+              why: r.why
+            }))
+          });
+        }
+      } catch (err) { /* optional mixes */ }
+    }
+
+    // ---------- Anchor rail ("Because you played <top track>") ----------
+    if (allSeeds.length && candidatePool.length >= 6) {
+      try {
+        const anchor = allSeeds[0];
+        const anchorRecs = hybridRec.recommend([anchor], candidatePool, {
+          limit: 10,
+          recentlyPlayedIds: recentPlayedIds,
+          negativeSeeds,
+          collabScores: alsCollabScores,
+          diversity: 0.72
+        });
+        if (anchorRecs.length >= 4) {
+          rails.push({
+            id: 'because',
+            title: 'Because you played ' + anchor.title,
+            reason: anchor.artist || anchor.language || 'Similar vibe',
+            items: anchorRecs.map((r) => ({
+              ...toClientHybridSong(r.song),
+              match: Math.min(100, Math.round(r.score * 100)),
+              why: r.why
+            }))
+          });
+        }
+      } catch (err) { /* optional rail */ }
+    }
+
+    // ---------- "Listeners also played" (multi-seed ALS, backfilled from suggestions) ----------
     try {
-      const model = await getCollabModel();
-      if (model && enrichedJioSeeds.length) {
-        const seedSids = [...new Set(enrichedJioSeeds.map((s) => String(s.id)))].slice(0, 3);
-        const likeThis = [];
-        const seenLike = new Set();
-        for (const sid of seedSids) {
-          for (const r of model.itemRecs(sid, 5)) {
-            if (r.score < 0.05 || seenLike.has(r.id)) continue;
-            seenLike.add(r.id);
-            likeThis.push(r.id);
-          }
-        }
+      const jioSeedItems = allSeeds.filter((s) => s.isJioSaavn || isJioSaavnId(s.id));
+      let listenerSongs = [];
+      if (model && jioSeedItems.length) {
+        const weightedSeeds = jioSeedItems.slice(0, 5).map((s) => ({
+          id: String(s.id),
+          weight: s.weight || 1
+        }));
+        const likeThis = model.itemsLike(weightedSeeds, 15, recentPlayedIds)
+          .filter((r) => r.score >= 0.05 && !negIdSet.has(String(r.id)))
+          .map((r) => r.id);
         if (likeThis.length) {
-          const songs = [];
-          for (let i = 0; i < likeThis.length; i += 10) {
-            const chunk = likeThis.slice(i, i + 10);
-            const body = await jiosaavnRequest('/api/songs?ids=' + encodeURIComponent(chunk.join(',')));
-            const raws = (body.data && Array.isArray(body.data)) ? body.data : [];
-            for (const raw of raws) {
-              const s = jiosaavnToSong(raw);
-              if (s && s.file) songs.push(s);
-            }
-          }
-          if (songs.length) rails.push({ id: 'listeners', title: 'Listeners also played', items: songs.slice(0, 12).map(toClientHybridSong) });
+          listenerSongs = await fetchJioSongsByIds(likeThis);
         }
+      }
+      if (listenerSongs.length < 6 && suggestionBatches.length) {
+        const have = new Set(listenerSongs.map((s) => String(s.id)));
+        for (const batch of suggestionBatches) {
+          if (!Array.isArray(batch)) continue;
+          for (const raw of batch) {
+            const s = jiosaavnToSong(raw);
+            if (!s.file || have.has(String(s.id)) || negIdSet.has(String(s.id))) continue;
+            have.add(String(s.id));
+            listenerSongs.push(s);
+            if (listenerSongs.length >= 12) break;
+          }
+          if (listenerSongs.length >= 12) break;
+        }
+      }
+      if (listenerSongs.length) {
+        rails.push({
+          id: 'listeners',
+          title: 'Listeners also played',
+          items: listenerSongs.slice(0, 12).map(toClientHybridSong)
+        });
       }
     } catch (err) { /* optional rail */ }
 
-    // ---------- Trending (fallback when no personalization) ----------
-    if (candidatePool.length) {
-      // Trend rank: by playCount within the fetched pool
-      const trending = candidatePool
+    // ---------- Trending now (decoupled global hits pool) ----------
+    const finalTrendingSource = trendingPool.length ? trendingPool : candidatePool;
+    if (finalTrendingSource.length) {
+      const trending = finalTrendingSource
         .slice()
         .sort((a, b) => (Number(b.playCount) || 0) - (Number(a.playCount) || 0))
-        .slice(0, 12)
+        .slice(0, 16)
         .map(toClientHybridSong);
       rails.push({ id: 'trending', title: 'Trending now', items: trending });
     }
@@ -1283,9 +1887,183 @@ app.get('/api/jiosaavn/home', async (req, res) => {
 
     const payload = { rails };
     recCache.set(cacheKey, payload);
+    res.set('x-recs-ms', String(Date.now() - started));
     res.json(payload);
   } catch (err) {
     res.status(500).json({ error: err.message });
+  }
+});
+
+/**
+ * GET /api/jiosaavn/radio?songId=&uid=&limit=&exclude=
+ * Spotify Song Radio / Autoplay endpoint: blends JioSaavn /songs/:id/suggestions,
+ * ALS itemRecs, artist/language candidate pool, and MMR diversity.
+ */
+app.get('/api/jiosaavn/radio', async (req, res) => {
+  try {
+    const songId = String(req.query.songId || '').trim();
+    if (!songId) return res.status(400).json({ error: 'songId is required' });
+    const uid = sanitizeUid(req.query.uid);
+    const limit = Math.min(Number(req.query.limit) || 20, 35);
+    const excludeParam = String(req.query.exclude || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    const [signals, model, rawSug, seedFetched] = await Promise.all([
+      uid ? hydrateUserSignals(uid).catch(() => null) : Promise.resolve(null),
+      getCollabModel().catch(() => null),
+      isJioSaavnId(songId) ? jiosaavnSongSuggestions(songId, 20).catch(() => []) : Promise.resolve([]),
+      isJioSaavnId(songId) ? fetchJioSongsByIds([songId]).catch(() => []) : Promise.resolve([])
+    ]);
+
+    let seedSong = seedFetched[0] || jioSongCache.get(songId) || null;
+    if (!seedSong) {
+      const catalog = await loadCatalog().catch(() => []);
+      const row = (catalog || []).find((s) => String(s.id) === songId);
+      if (row) seedSong = toClientHybridSong(row);
+    }
+
+    const negIds = new Set([...excludeParam, songId]);
+    if (signals && signals.negativeIds) {
+      for (const nid of signals.negativeIds) negIds.add(nid);
+    }
+
+    const radioQueries = [];
+    if (seedSong) {
+      const primaryArt = String(seedSong.artist || '').split(',')[0].trim();
+      if (primaryArt) radioQueries.push(primaryArt);
+      if (seedSong.language) radioQueries.push(seedSong.language + ' hits');
+    }
+    if (!radioQueries.length) radioQueries.push('hindi hits', 'english hits');
+
+    const queryBatches = await parallelLimit([...new Set(radioQueries)].slice(0, 2), 2, (q) =>
+      jiosaavnSearchSongs(q, 14)
+    );
+
+    const seen = new Set();
+    const pool = [];
+    const addRaw = (raw) => {
+      const s = jiosaavnToSong(raw);
+      const id = String(s.id);
+      if (!s.file || negIds.has(id) || seen.has(id)) return;
+      seen.add(id);
+      jioSongCache.set(id, s, JIO_SONG_CACHE_TTL_MS);
+      pool.push(s);
+    };
+    if (Array.isArray(rawSug)) rawSug.forEach(addRaw);
+    queryBatches.forEach((b) => { if (Array.isArray(b)) b.forEach(addRaw); });
+
+    let collabScores = null;
+    if (model) {
+      const itemLike = model.itemRecs(songId, 25, [...negIds]);
+      if (itemLike.length) {
+        collabScores = new Map(itemLike.map((r) => [r.id, r.score]));
+      }
+    }
+
+    let items;
+    if (seedSong && pool.length) {
+      const ranked = hybridRec.recommend([seedSong], pool, {
+        limit,
+        recentlyPlayedIds: excludeParam,
+        negativeSeeds: (signals && signals.negativeSeeds) || [],
+        collabScores,
+        diversity: 0.74
+      });
+      items = ranked.map((r) => ({
+        ...toClientHybridSong(r.song),
+        match: Math.min(100, Math.round(r.score * 100)),
+        why: r.why
+      }));
+    } else {
+      items = pool.slice(0, limit).map(toClientHybridSong);
+    }
+
+    res.json({
+      seed: seedSong ? toClientHybridSong(seedSong) : null,
+      items
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+/**
+ * JioSaavn Album / Artist / Playlist detail wrappers (normalized into HomeSongDto lists
+ * without colliding with SoundSip user `/api/playlists`).
+ */
+app.get('/api/jiosaavn/album', async (req, res) => {
+  try {
+    const id = String(req.query.id || '').trim();
+    if (!id) return res.status(400).json({ error: 'id is required' });
+    const body = await jiosaavnRequest('/api/albums?id=' + encodeURIComponent(id));
+    const d = (body && body.data) || {};
+    const songs = (Array.isArray(d.songs) ? d.songs : [])
+      .map(jiosaavnToSong)
+      .filter((s) => s.file)
+      .map(toClientHybridSong);
+    res.json({
+      id: String(d.id || id),
+      title: decodeEntities(d.name || d.title || 'Album'),
+      subtitle: d.year ? `Album • ${d.year}` : (d.language || 'Album'),
+      cover: pickBestImage(d.image),
+      type: 'album',
+      items: songs
+    });
+  } catch (err) {
+    res.status(502).json({ error: err.message });
+  }
+});
+
+app.get('/api/jiosaavn/artist', async (req, res) => {
+  try {
+    const id = String(req.query.id || '').trim();
+    if (!id) return res.status(400).json({ error: 'id is required' });
+    const body = await jiosaavnRequest('/api/artists/' + encodeURIComponent(id) + '?songCount=25');
+    const d = (body && body.data) || {};
+    const rawTracks = [...(Array.isArray(d.topSongs) ? d.topSongs : []), ...(Array.isArray(d.singles) ? d.singles : [])];
+    const seen = new Set();
+    const items = [];
+    for (const r of rawTracks) {
+      const s = jiosaavnToSong(r);
+      if (!s.file || seen.has(String(s.id))) continue;
+      seen.add(String(s.id));
+      items.push(toClientHybridSong(s));
+    }
+    res.json({
+      id: String(d.id || id),
+      title: decodeEntities(d.name || 'Artist'),
+      subtitle: d.fanCount ? `${d.fanCount} listeners` : (d.dominantLanguage || 'Artist'),
+      cover: pickBestImage(d.image),
+      type: 'artist',
+      items
+    });
+  } catch (err) {
+    res.status(502).json({ error: err.message });
+  }
+});
+
+app.get('/api/jiosaavn/playlist', async (req, res) => {
+  try {
+    const id = String(req.query.id || '').trim();
+    if (!id) return res.status(400).json({ error: 'id is required' });
+    const body = await jiosaavnRequest('/api/playlists?id=' + encodeURIComponent(id) + '&limit=40');
+    const d = (body && body.data) || {};
+    const songs = (Array.isArray(d.songs) ? d.songs : [])
+      .map(jiosaavnToSong)
+      .filter((s) => s.file)
+      .map(toClientHybridSong);
+    res.json({
+      id: String(d.id || id),
+      title: decodeEntities(d.name || d.title || 'Playlist'),
+      subtitle: decodeEntities(d.description || d.language || 'Playlist'),
+      cover: pickBestImage(d.image),
+      type: 'playlist',
+      items: songs
+    });
+  } catch (err) {
+    res.status(502).json({ error: err.message });
   }
 });
 
@@ -1646,6 +2424,7 @@ app.post('/api/library/songs', async (req, res) => {
       return res.status(ins.status || 500).json({ error: (ins.body && ins.body.message) || 'Could not save song.' });
     }
     const row = Array.isArray(ins.body) ? ins.body[0] : ins.body || {};
+    catalogCache.rows = null;
     res.json(toClientLibrarySong(row));
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -1666,6 +2445,7 @@ app.delete('/api/library/songs/:id', async (req, res) => {
     if (!del.ok) {
       return res.status(del.status || 500).json({ error: (del.body && del.body.message) || 'Could not delete song.' });
     }
+    catalogCache.rows = null;
     // Best-effort cleanup of the uploaded audio object.
     if (row && row.storage_path) {
       try {
@@ -1882,6 +2662,7 @@ app.put('/api/favorites', async (req, res) => {
     if (!upd.ok) {
       return res.status(upd.status || 500).json({ error: (upd.body && upd.body.message) || 'Could not save favorite.' });
     }
+    invalidateUserRecs(actor);
     res.json({ ok: true });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -1900,6 +2681,7 @@ app.delete('/api/favorites', async (req, res) => {
     if (!del.ok) {
       return res.status(del.status || 500).json({ error: (del.body && del.body.message) || 'Could not remove favorite.' });
     }
+    invalidateUserRecs(actor);
     res.json({ ok: true });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -1942,6 +2724,7 @@ app.put('/api/recent', async (req, res) => {
     if (!upd.ok) {
       return res.status(upd.status || 500).json({ error: (upd.body && upd.body.message) || 'Could not save recent.' });
     }
+    invalidateUserRecs(actor);
     res.json({ ok: true });
   } catch (err) {
     res.status(500).json({ error: err.message });
