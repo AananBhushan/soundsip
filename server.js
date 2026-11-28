@@ -38,6 +38,8 @@ const {
   mapSearchAlbum,
   mapSearchPlaylist,
   buildUserTasteProfile,
+  expandMoodQuery,
+  correctQuery,
   rankSearchSongs,
   pickTopResult
 } = require('./search-utils');
@@ -417,6 +419,9 @@ class TtlLruCache {
 
 const recCache = new TtlLruCache(250);
 const suggestCache = new TtlLruCache(80);
+const jioSearchCache = new TtlLruCache(120);
+const JIO_SEARCH_CACHE_TTL_MS = 3 * 60 * 1000;
+const searchCtrMap = new Map(); // normalizedQuery -> Map<entityId, clicks>
 const jioSongCache = new TtlLruCache(400);
 const sessionSignalsCache = new TtlLruCache(500);
 const SESSION_SIGNAL_TTL_MS = 2 * 60 * 60 * 1000;
@@ -537,6 +542,28 @@ function snapshotRowToSong(songId, songType, snap, catalogById) {
   return null;
 }
 
+function scorePlaybackEvent(ev, nowMs = Date.now()) {
+  const type = String(ev && ev.event_type || '').toLowerCase();
+  const ageMs = ev && ev.created_at ? Math.max(0, nowMs - Date.parse(ev.created_at)) : 0;
+  const ageDays = Number.isFinite(ageMs) ? ageMs / 86400000 : 7;
+  const listened = Number(ev && ev.listened_ms) || 0;
+  const duration = Number(ev && ev.duration_ms) || 0;
+
+  if (type === 'complete') {
+    return { delta: 1.4 * Math.exp(-ageDays / 21), isInstantSkip: false };
+  }
+  if (type === 'play') {
+    const ratio = duration > 0 ? Math.min(1, Math.max(0.25, listened / duration)) : 0.45;
+    return { delta: (0.35 + 0.35 * ratio) * Math.exp(-ageDays / 14), isInstantSkip: false };
+  }
+  if (type === 'skip') {
+    const isInstant = listened > 0 && listened < 5000;
+    const penalty = isInstant ? 0.9 : 0.4;
+    return { delta: -penalty * Math.exp(-ageDays / 10), isInstantSkip: isInstant };
+  }
+  return { delta: 0, isInstantSkip: false };
+}
+
 async function hydrateUserSignals(uid, catalogInput = null) {
   const result = {
     allSeeds: [],
@@ -576,7 +603,7 @@ async function hydrateUserSignals(uid, catalogInput = null) {
     if (playbackEventsTableAvailable) {
       tasks.push(
         supabaseGet(
-          `playback_events?select=song_id,event_type,created_at&user_id=eq.${encodeURIComponent(uid)}&order=created_at.desc&limit=40`
+          `playback_events?select=song_id,song_type,event_type,listened_ms,duration_ms,created_at&user_id=eq.${encodeURIComponent(uid)}&order=created_at.desc&limit=500`
         ).catch((err) => {
           if (/42P01|playback_events/i.test(String(err && err.message))) {
             playbackEventsTableAvailable = false;
@@ -590,12 +617,34 @@ async function hydrateUserSignals(uid, catalogInput = null) {
     favRows = Array.isArray(res[1]) ? res[1] : [];
     catalog = Array.isArray(res[2]) ? res[2] : [];
     const pbEvents = Array.isArray(res[3]) ? res[3] : [];
+    const nowMs = Date.now();
+    const pbStats = new Map();
     for (const ev of pbEvents) {
       const sid = String(ev.song_id || '');
       if (!sid) continue;
-      if (ev.event_type === 'skip') result.negativeIds.add(sid);
-      if (ev.event_type === 'complete') {
-        result.userItemWeights.set(sid, (result.userItemWeights.get(sid) || 0) + 0.6);
+      let st = pbStats.get(sid);
+      if (!st) {
+        st = { netScore: 0, plays: 0, completes: 0, skips: 0, instantSkips: 0 };
+        pbStats.set(sid, st);
+      }
+      const { delta, isInstantSkip } = scorePlaybackEvent(ev, nowMs);
+      st.netScore += delta;
+      if (ev.event_type === 'play') st.plays += 1;
+      else if (ev.event_type === 'complete') st.completes += 1;
+      else if (ev.event_type === 'skip') {
+        st.skips += 1;
+        if (isInstantSkip) st.instantSkips += 1;
+      }
+    }
+    for (const [sid, st] of pbStats) {
+      if (st.netScore < 0 || (st.skips >= 2 && st.completes === 0)) {
+        result.negativeIds.add(sid);
+      } else if (st.netScore > 0) {
+        const repeatBonus = st.completes >= 2 ? 0.35 : 0;
+        result.userItemWeights.set(
+          sid,
+          (result.userItemWeights.get(sid) || 0) + Math.min(3.5, st.netScore + repeatBonus)
+        );
       }
     }
   } catch (err) { /* personalization optional */ }
@@ -633,6 +682,14 @@ async function hydrateUserSignals(uid, catalogInput = null) {
   if (missingJioIds.length) {
     const fetched = await fetchJioSongsByIds(missingJioIds).catch(() => []);
     for (const s of fetched) snapshotMap.set(String(s.id), s);
+  }
+
+  for (const nid of result.negativeIds) {
+    if (result.favSet.has(nid)) continue;
+    const negSong = snapshotMap.get(nid) || (catalogById.has(nid) ? toClientHybridSong(catalogById.get(nid)) : null);
+    if (negSong && !result.negativeSeeds.some((x) => String(x.id) === nid)) {
+      result.negativeSeeds.push(negSong);
+    }
   }
 
   for (const id of orderedIds) {
@@ -679,9 +736,13 @@ async function getCollabModel() {
     try {
       const now = Date.now();
       const since = new Date(now - 30 * 86400000).toISOString();
-      const [recent, favs] = await Promise.all([
+      const pbTask = playbackEventsTableAvailable
+        ? supabaseGet(`playback_events?select=user_id,song_id,event_type,listened_ms,duration_ms,created_at&created_at=gte.${encodeURIComponent(since)}&limit=8000`).catch(() => [])
+        : Promise.resolve([]);
+      const [recent, favs, pbRows] = await Promise.all([
         supabaseGet(`recently_played?select=user_id,song_id,played_at&played_at=gte.${encodeURIComponent(since)}&limit=8000`),
-        supabaseGet(`favorites?select=user_id,song_id&limit=8000`)
+        supabaseGet(`favorites?select=user_id,song_id&limit=8000`),
+        pbTask
       ]);
       const interactions = [];
       for (const r of recent) {
@@ -692,6 +753,19 @@ async function getCollabModel() {
       }
       for (const r of favs) {
         if (r.user_id && r.song_id) interactions.push({ userId: r.user_id, itemId: r.song_id, value: 2.2 });
+      }
+      const pbAgg = new Map();
+      for (const ev of (Array.isArray(pbRows) ? pbRows : [])) {
+        if (!ev.user_id || !ev.song_id) continue;
+        const key = `${ev.user_id}\0${ev.song_id}`;
+        const { delta } = scorePlaybackEvent(ev, now);
+        pbAgg.set(key, (pbAgg.get(key) || 0) + delta);
+      }
+      for (const [key, net] of pbAgg) {
+        if (net > 0.15) {
+          const [userId, itemId] = key.split('\0');
+          interactions.push({ userId, itemId, value: Math.min(3.5, net) });
+        }
       }
       let model = null;
       if (interactions.length >= 50) {
@@ -1299,18 +1373,49 @@ app.get('/api/search/all', async (req, res) => {
     const uid = sanitizeUid(req.query.uid);
     const limit = Math.min(Number(req.query.limit) || 20, 40);
     if (!query) {
-      return res.json({ topResult: null, songs: [], artists: [], albums: [], playlists: [] });
+      return res.json({ topResult: null, didYouMean: null, songs: [], artists: [], albums: [], playlists: [] });
     }
 
-    const [jioAll, jioSongsRaw, catalog, signals] = await Promise.all([
-      jiosaavnSearchAll(query).catch(() => null),
-      jiosaavnSearchSongs(query, Math.min(limit, 24)).catch(() => []),
+    const normKey = normalizeText(query);
+    const [catalog, signals] = await Promise.all([
       loadCatalog().catch(() => []),
       uid ? hydrateUserSignals(uid).catch(() => null) : Promise.resolve(null)
     ]);
 
+    let cachedUpstream = jioSearchCache.get('all:' + normKey);
+    if (!cachedUpstream) {
+      const { expanded, isMood } = expandMoodQuery(query);
+      const effectiveQuery = isMood ? expanded : query;
+      let [jioAll, jioSongsRaw] = await Promise.all([
+        jiosaavnSearchAll(effectiveQuery).catch(() => null),
+        jiosaavnSearchSongs(effectiveQuery, Math.min(limit, 24)).catch(() => [])
+      ]);
+
+      let didYouMean = null;
+      if ((!Array.isArray(jioSongsRaw) || jioSongsRaw.length === 0) && !isMood) {
+        const vocab = [
+          ...BROWSE_CATEGORIES,
+          ...(catalog || []).flatMap((s) => [s.title, s.artist, s.album].filter(Boolean))
+        ];
+        const { corrected, changed } = correctQuery(query, vocab);
+        if (changed && corrected) {
+          didYouMean = corrected;
+          [jioAll, jioSongsRaw] = await Promise.all([
+            jiosaavnSearchAll(corrected).catch(() => null),
+            jiosaavnSearchSongs(corrected, Math.min(limit, 24)).catch(() => [])
+          ]);
+        }
+      }
+
+      cachedUpstream = { jioAll, jioSongsRaw, didYouMean };
+      jioSearchCache.set('all:' + normKey, cachedUpstream, JIO_SEARCH_CACHE_TTL_MS);
+    }
+
+    const { jioAll, jioSongsRaw, didYouMean } = cachedUpstream;
+    const rankQuery = didYouMean || query;
+
     const libMatches = (catalog || [])
-      .map((s) => ({ s, score: scoreSearchRow(s, query) }))
+      .map((s) => ({ s, score: scoreSearchRow(s, rankQuery) }))
       .filter((x) => x.score > 1.5)
       .sort((a, b) => b.score - a.score)
       .slice(0, 8)
@@ -1330,7 +1435,8 @@ app.get('/api/search/all', async (req, res) => {
       ? buildUserTasteProfile(signals.allSeeds, signals.negativeIds, signals.negativeArtists)
       : null;
 
-    const songs = rankSearchSongs([...jioSongs, ...libMatches], query, taste, limit);
+    const ctrMap = searchCtrMap.get(normKey) || null;
+    const songs = rankSearchSongs([...jioSongs, ...libMatches], rankQuery, taste, limit, ctrMap);
     const artists = (jioAll && jioAll.artists && Array.isArray(jioAll.artists.results))
       ? jioAll.artists.results.map(mapSearchArtist).filter(Boolean).slice(0, 10)
       : [];
@@ -1340,9 +1446,9 @@ app.get('/api/search/all', async (req, res) => {
     const playlists = (jioAll && jioAll.playlists && Array.isArray(jioAll.playlists.results))
       ? jioAll.playlists.results.map(mapSearchPlaylist).filter(Boolean).slice(0, 10)
       : [];
-    const topResult = pickTopResult(query, songs, artists, albums, playlists);
+    const topResult = pickTopResult(rankQuery, songs, artists, albums, playlists);
 
-    res.json({ topResult, songs, artists, albums, playlists });
+    res.json({ topResult, didYouMean: didYouMean || null, songs, artists, albums, playlists });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -1392,6 +1498,7 @@ app.get('/api/cache/stats', (req, res) => {
   res.json({
     recCache: recCache.stats(),
     suggestCache: suggestCache.stats(),
+    jioSearchCache: jioSearchCache.stats(),
     jioSongCache: jioSongCache.stats(),
     sessionSignals: sessionSignalsCache.stats(),
     collab: {
@@ -1410,10 +1517,22 @@ app.get('/api/cache/stats', (req, res) => {
  */
 app.post('/api/events/search', async (req, res) => {
   try {
-    const rawQuery = String((req.body || {}).query || '').trim().slice(0, 60);
+    const body = req.body || {};
+    const rawQuery = String(body.query || '').trim().slice(0, 60);
     if (!rawQuery) return res.status(400).json({ error: 'query is required' });
 
-    const user_id = await resolveActor(req, req.body || {});
+    const clickedId = body.clicked_id ? String(body.clicked_id).trim() : '';
+    if (clickedId) {
+      const normQ = normalizeText(rawQuery);
+      let map = searchCtrMap.get(normQ);
+      if (!map) {
+        map = new Map();
+        searchCtrMap.set(normQ, map);
+      }
+      map.set(clickedId, (map.get(clickedId) || 0) + 1);
+    }
+
+    const user_id = await resolveActor(req, body);
     if (SUPABASE_URL && SUPABASE_SERVICE_KEY) {
       try {
         await supabasePost('search_history', { user_id, query: rawQuery });

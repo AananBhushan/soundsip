@@ -317,9 +317,79 @@ function buildUserTasteProfile(seeds = [], negIds = new Set(), negArtists = new 
   };
 }
 
+const MOOD_EXPANSIONS = {
+  sad: 'sad hindi heartbreak songs',
+  heartbreak: 'sad hindi heartbreak songs',
+  chill: 'chill lofi hindi acoustic',
+  lofi: 'hindi lofi chill',
+  gym: 'workout bollywood pump energetic',
+  workout: 'workout bollywood pump energetic',
+  romantic: 'romantic hindi love songs',
+  love: 'romantic hindi love songs',
+  party: 'bollywood party dance hits',
+  dance: 'bollywood party dance hits',
+  retro: '90s evergreen hindi retro',
+  '90s': '90s evergreen hindi retro',
+  devotional: 'bhajan aarti devotional',
+  bhajan: 'bhajan aarti devotional',
+  sufi: 'sufi soulful hindi'
+};
+
+function expandMoodQuery(query) {
+  const norm = normalizeText(query);
+  if (!norm) return { expanded: query, isMood: false };
+  const tokens = norm.split(/\s+/).filter(Boolean);
+  if (tokens.length <= 2) {
+    for (const t of tokens) {
+      if (MOOD_EXPANSIONS[t]) {
+        return { expanded: MOOD_EXPANSIONS[t], isMood: true };
+      }
+    }
+  }
+  return { expanded: query, isMood: false };
+}
+
+function correctQuery(query, vocabulary = []) {
+  const norm = normalizeText(query);
+  if (!norm) return { corrected: query, changed: false };
+  const vocabWords = new Set();
+  for (const entry of vocabulary) {
+    for (const w of normalizeText(entry).split(/\s+/)) {
+      if (w.length >= 3) vocabWords.add(w);
+    }
+  }
+  if (!vocabWords.size) return { corrected: query, changed: false };
+
+  const tokens = norm.split(/\s+/).filter(Boolean);
+  let changed = false;
+  const fixed = tokens.map((t) => {
+    if (t.length < 3 || vocabWords.has(t)) return t;
+    const tPhon = phoneticKey(t);
+    const maxDist = t.length >= 6 ? 2 : 1;
+    let bestWord = t;
+    let bestScore = Infinity;
+    for (const w of vocabWords) {
+      if (Math.abs(w.length - t.length) > 3) continue;
+      if (tPhon && phoneticKey(w) === tPhon) {
+        bestWord = w;
+        bestScore = 0;
+        break;
+      }
+      const d = levenshtein(t, w);
+      if (d <= maxDist && d < bestScore) {
+        bestScore = d;
+        bestWord = w;
+      }
+    }
+    if (bestWord !== t) changed = true;
+    return bestWord;
+  });
+  return { corrected: fixed.join(' '), changed };
+}
+
 // Score & deduplicate search songs combining lexical match, popularity,
-// explicit artist/language user affinity, and skipped-song demotion.
-function rankSearchSongs(songs, query, tasteProfile = null, limit = 30) {
+// explicit artist/language user affinity, CTR boost, and skipped-song demotion.
+function rankSearchSongs(songs, query, tasteProfile = null, limit = 30, ctrMap = null) {
   const normQ = normalizeText(query);
   const seenKeys = new Set();
   const scored = [];
@@ -329,9 +399,9 @@ function rankSearchSongs(songs, query, tasteProfile = null, limit = 30) {
     if (!song || !song.file) continue;
 
     const dedupKey = normalizeText(song.title) + '::' + normalizeText((artistList(song)[0]) || '');
-    if (seenKeys.has(dedupKey) && seenKeys.has('id:' + String(song.id))) continue;
-    if (seenKeys.has(dedupKey) && !normQ) continue;
-    seenKeys.add('id:' + String(song.id));
+    const idKey = 'id:' + String(song.id);
+    if (seenKeys.has(dedupKey) || seenKeys.has(idKey)) continue;
+    seenKeys.add(idKey);
     seenKeys.add(dedupKey);
 
     const lexical = normQ ? scoreSearchRow(song, normQ) : 1.0;
@@ -361,7 +431,10 @@ function rankSearchSongs(songs, query, tasteProfile = null, limit = 30) {
       }
     }
 
-    const total = lexical * 1.4 + pop + rankPrior + tasteBoost - skipPenalty;
+    const clicks = ctrMap ? (ctrMap.get(String(song.id)) || 0) : 0;
+    const ctrBoost = clicks > 0 ? Math.min(1.6, Math.log1p(clicks) * 0.55) : 0;
+
+    const total = lexical * 1.4 + pop + rankPrior + tasteBoost + ctrBoost - skipPenalty;
     scored.push({ song, total });
   }
 
@@ -431,6 +504,8 @@ module.exports = {
   mapSearchAlbum,
   mapSearchPlaylist,
   buildUserTasteProfile,
+  expandMoodQuery,
+  correctQuery,
   rankSearchSongs,
   pickTopResult
 };
