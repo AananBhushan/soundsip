@@ -43,7 +43,8 @@ const {
   expandMoodQuery,
   correctQuery,
   rankSearchSongs,
-  pickTopResult
+  pickTopResult,
+  transliterateIndic
 } = require('./search-utils');
 
 const app = express();
@@ -362,6 +363,31 @@ async function supabasePost(path, body) {
   return res;
 }
 
+// True only when a table/function genuinely does not exist (migration not applied).
+// Do NOT match on table names: constraint, permission or schema-cache errors also
+// mention them and used to permanently switch telemetry / recall off.
+function isMissingDbObject(err) {
+  const msg = String((err && err.message) || err || '');
+  return /\b(42P01|42883|PGRST202|PGRST205)\b|relation "[^"]+" does not exist|function [^\s]+ does not exist/i.test(msg);
+}
+
+// RPC call that returns parsed JSON. (supabasePost sends `Prefer: return=minimal`
+// and returns the raw Response, so it can never be used to read RPC results.)
+async function supabaseRpc(fn, args, { timeoutMs = 4000 } = {}) {
+  const res = await fetch(`${SUPABASE_URL}/rest/v1/rpc/${fn}`, {
+    method: 'POST',
+    headers: {
+      apikey: SUPABASE_SERVICE_KEY,
+      Authorization: `Bearer ${SUPABASE_SERVICE_KEY}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify(args || {}),
+    signal: AbortSignal.timeout(timeoutMs)
+  });
+  if (!res.ok) throw new Error(`Supabase ${res.status}: ${(await res.text()).slice(0, 200)}`);
+  return res.json();
+}
+
 // ---------- Music recommendation helpers (Home feed + search) ----------
 
 const REC_CACHE_TTL_MS = 5 * 60 * 1000;
@@ -620,7 +646,7 @@ async function hydrateUserSignals(uid, catalogInput = null) {
         supabaseGet(
           `playback_events?select=song_id,song_type,event_type,listened_ms,duration_ms,created_at&user_id=eq.${encodeURIComponent(uid)}&order=created_at.desc&limit=500`
         ).catch((err) => {
-          if (/42P01|playback_events/i.test(String(err && err.message))) {
+          if (isMissingDbObject(err)) {
             playbackEventsTableAvailable = false;
           }
           return [];
@@ -874,7 +900,7 @@ async function flushJioCatalogUpserts() {
       });
     } catch (err) {
       const msg = String(err && err.message || err);
-      if (/42P01|jiosaavn_catalog_cache/i.test(msg)) {
+      if (isMissingDbObject(err)) {
         pgvectorCacheAvailable = false;
         break;
       }
@@ -890,7 +916,7 @@ async function fetchPgvectorCandidates(seeds, negativeSeeds = [], excludeIds = [
   const centroid = hybridRec.averageSeedEmbedding(seeds, negativeSeeds);
   if (!centroid) return [];
   try {
-    const rows = await supabasePost('rpc/match_jiosaavn_songs', {
+    const rows = await supabaseRpc('match_jiosaavn_songs', {
       query_embedding: toVectorLiteral(centroid),
       match_count: matchCount,
       exclude_ids: (excludeIds || []).slice(0, 80).map(String)
@@ -904,8 +930,49 @@ async function fetchPgvectorCandidates(seeds, negativeSeeds = [], excludeIds = [
       return r.payload;
     }).filter((s) => s && s.id && s.file);
   } catch (err) {
-    if (/42P01|42883|match_jiosaavn_songs|jiosaavn_catalog_cache/i.test(String(err && err.message))) {
+    if (isMissingDbObject(err)) {
       pgvectorCacheAvailable = false;
+    }
+    return [];
+  }
+}
+
+// ---------- Local (Postgres trigram) catalog search ----------
+// Typo-tolerant search over jiosaavn_catalog_cache via the search_jiosaavn_cache RPC.
+// Complements the JioSaavn API: instant, survives upstream failures, fixes typos.
+let localSearchAvailable = true;
+let localSearchRetryAt = 0;
+const LOCAL_SEARCH_TIMEOUT_MS = 1500;
+
+async function searchLocalCatalog(query, limit = 20) {
+  if (!SUPABASE_URL || !SUPABASE_SERVICE_KEY) return [];
+  if (!localSearchAvailable) {
+    if (Date.now() < localSearchRetryAt) return [];
+    localSearchAvailable = true; // migration may have been applied since
+  }
+  let q = String(query || '').trim().slice(0, 80);
+  if (/[\u0900-\u097F\u0A00-\u0A7F]/.test(q)) q = transliterateIndic(q);
+  if (q.length < 2) return [];
+  try {
+    const rows = await supabaseRpc(
+      'search_jiosaavn_cache',
+      { q, match_count: Math.min(Math.max(Number(limit) || 20, 1), 60) },
+      { timeoutMs: LOCAL_SEARCH_TIMEOUT_MS }
+    );
+    if (!Array.isArray(rows)) return [];
+    const out = [];
+    for (const r of rows) {
+      let payload = r && r.payload;
+      if (typeof payload === 'string') {
+        try { payload = JSON.parse(payload); } catch (_) { payload = null; }
+      }
+      if (payload && payload.id && payload.file) out.push(toClientHybridSong(payload));
+    }
+    return out;
+  } catch (err) {
+    if (isMissingDbObject(err)) {
+      localSearchAvailable = false;
+      localSearchRetryAt = Date.now() + 5 * 60 * 1000;
     }
     return [];
   }
@@ -1333,10 +1400,11 @@ app.get('/api/search/suggest', async (req, res) => {
     if (cached) return res.json(cached);
 
     const norm = normalizeText(raw);
-    const [catalog, jioAll, jioSongsRaw] = await Promise.all([
+    const [catalog, jioAll, jioSongsRaw, localSongs] = await Promise.all([
       loadCatalog().catch(() => []),
       jiosaavnSearchAll(raw).catch(() => null),
-      jiosaavnSearchSongs(raw, 6).catch(() => [])
+      jiosaavnSearchSongs(raw, 6).catch(() => []),
+      searchLocalCatalog(raw, 8)
     ]);
 
     const libScored = (catalog || [])
@@ -1349,7 +1417,7 @@ app.get('/api/search/suggest', async (req, res) => {
     const jioSongs = Array.isArray(jioSongsRaw)
       ? jioSongsRaw.map(jiosaavnToSong).filter((s) => s.file).map(toClientHybridSong)
       : [];
-    const songs = rankSearchSongs([...jioSongs, ...libScored], raw, null, 8);
+    const songs = rankSearchSongs([...jioSongs, ...localSongs, ...libScored], raw, null, 8);
 
     const artistItems = (jioAll && jioAll.artists && Array.isArray(jioAll.artists.results))
       ? jioAll.artists.results.map(mapSearchArtist).filter(Boolean).slice(0, 4)
@@ -1364,7 +1432,7 @@ app.get('/api/search/suggest', async (req, res) => {
     const artistSet = new Set(artistItems.map((a) => a.title));
     const albumSet = new Set(albumItems.map((a) => a.title));
     const genreCount = new Map();
-    for (const s of [...jioSongs, ...libScored]) {
+    for (const s of [...jioSongs, ...localSongs, ...libScored]) {
       for (const a of artistList(s)) artistSet.add(a);
       if (s.album) albumSet.add(s.album);
       for (const g of String(s.genre || '').split(/[,;/\s]+/)) {
@@ -1524,9 +1592,10 @@ app.get('/api/search/all', async (req, res) => {
     }
 
     const normKey = normalizeText(query);
-    const [catalog, signals] = await Promise.all([
+    const [catalog, signals, localSongs] = await Promise.all([
       loadCatalog().catch(() => []),
-      uid ? hydrateUserSignals(uid).catch(() => null) : Promise.resolve(null)
+      uid ? hydrateUserSignals(uid).catch(() => null) : Promise.resolve(null),
+      searchLocalCatalog(query, Math.min(limit, 20))
     ]);
 
     let cachedUpstream = jioSearchCache.get('all:' + normKey);
@@ -1584,7 +1653,7 @@ app.get('/api/search/all', async (req, res) => {
       : null;
 
     const ctrMap = searchCtrMap.get(normKey) || null;
-    const songs = rankSearchSongs([...jioSongs, ...libMatches], rankQuery, taste, limit, ctrMap);
+    const songs = rankSearchSongs([...jioSongs, ...localSongs, ...libMatches], rankQuery, taste, limit, ctrMap);
     const artists = (jioAll && jioAll.artists && Array.isArray(jioAll.artists.results))
       ? jioAll.artists.results.map(mapSearchArtist).filter(Boolean).slice(0, 10)
       : [];
@@ -1838,7 +1907,7 @@ app.post('/api/events/play', async (req, res) => {
         };
         supabasePost('playback_events', fullRow).catch((err) => {
           const msg = String(err && err.message || err);
-          if (/42P01|playback_events/i.test(msg)) {
+          if (isMissingDbObject(err)) {
             playbackEventsTableAvailable = false;
           } else if (/42703|column/i.test(msg)) {
             supabasePost('playback_events', baseRow).catch(() => {});

@@ -60,9 +60,32 @@ const INDIC_MAP = {
 };
 
 function transliterateIndic(str) {
+  const chars = [...String(str || '')];
+  // Devanagari U+0915-0939 / Gurmukhi U+0A15-0A39 consonants (nukta variants are handled below)
+  const isCons = (c) => {
+    if (!c) return false;
+    const cp = c.codePointAt(0);
+    return (cp >= 0x0915 && cp <= 0x0939) || (cp >= 0x0A15 && cp <= 0x0A39);
+  };
+  const isNukta = (c) => c === '\u093C' || c === '\u0A3C';
   let out = '';
-  for (const ch of String(str || '')) {
-    out += INDIC_MAP[ch] !== undefined ? INDIC_MAP[ch] : ch;
+  for (let i = 0; i < chars.length; i++) {
+    let ch = chars[i];
+    let latin;
+    let consumed = 0;
+    if (isNukta(chars[i + 1])) {
+      // map keys like 'क' + nukta are two code points; look the pair up explicitly
+      const pair = ch + chars[i + 1];
+      latin = INDIC_MAP[pair] !== undefined ? INDIC_MAP[pair] : (INDIC_MAP[ch] !== undefined ? INDIC_MAP[ch] : ch);
+      consumed = 1;
+    } else {
+      latin = INDIC_MAP[ch] !== undefined ? INDIC_MAP[ch] : ch;
+    }
+    out += latin;
+    i += consumed;
+    // Inherent "a": a consonant directly followed by another consonant (no matra/virama)
+    // is pronounced with a short "a" (कहानी -> kahaanee). Word-final consonants stay bare.
+    if (isCons(ch) && isCons(chars[i + 1])) out += 'a';
   }
   return out;
 }
@@ -522,6 +545,7 @@ module.exports = {
   decodeEntities,
   artistList,
   normalizeText,
+  transliterateIndic,
   phoneticKey,
   levenshtein,
   trigrams,
