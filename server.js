@@ -889,7 +889,13 @@ async function fetchPgvectorCandidates(seeds, negativeSeeds = [], excludeIds = [
       exclude_ids: (excludeIds || []).slice(0, 80).map(String)
     });
     if (!Array.isArray(rows)) return [];
-    return rows.map((r) => r && r.payload).filter((s) => s && s.id && s.file);
+    return rows.map((r) => {
+      if (!r || !r.payload) return null;
+      if (typeof r.payload === 'string') {
+        try { return JSON.parse(r.payload); } catch (_) { return null; }
+      }
+      return r.payload;
+    }).filter((s) => s && s.id && s.file);
   } catch (err) {
     if (/42P01|42883|match_jiosaavn_songs|jiosaavn_catalog_cache/i.test(String(err && err.message))) {
       pgvectorCacheAvailable = false;
@@ -1857,7 +1863,7 @@ function jiosaavnToSong(s) {
     subtitle: s.subtitle || '',
     type: s.type || '',
     label: (s.more_info && s.more_info.label) || '',
-    playCount: Number(s.play_count) || 0,
+    playCount: Number(s.playCount ?? s.play_count) || 0,
     hasLyrics: !!s.hasLyrics,
     featured_artists: featured.filter((a) => a && !primary.includes(a)).map((a) => a.name).filter(Boolean),
     isJioSaavn: true
