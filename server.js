@@ -22,6 +22,8 @@ const jiosaavnAppPromise = import('./jiosaavn-bridge.mjs').then(
 const hybridRec = require('./hybrid-recommender');
 // Implicit-feedback ALS collaborative recommender (also pure JS / no deps).
 const collabRec = require('./collaborative-recommender');
+// Session sequence (Markov + Item2Vec + co-occurrence) & contextual bandit rail ranker.
+const { SessionModel, detectSkipBurst, rankHomeRails, hourBucketOf } = require('./session-recommender');
 // Lexical, fuzzy, phonetic, and personalized search helpers.
 const {
   decodeEntities,
@@ -584,7 +586,8 @@ async function hydrateUserSignals(uid, catalogInput = null) {
     favSet: new Set(),
     userItemWeights: new Map(),
     negativeIds: new Set(),
-    negativeArtists: new Set()
+    negativeArtists: new Set(),
+    hasSkipBurst: false
   };
   if (!uid || !SUPABASE_URL || !SUPABASE_SERVICE_KEY) return result;
 
@@ -630,6 +633,7 @@ async function hydrateUserSignals(uid, catalogInput = null) {
     catalog = Array.isArray(res[2]) ? res[2] : [];
     const pbEvents = Array.isArray(res[3]) ? res[3] : [];
     const nowMs = Date.now();
+    result.hasSkipBurst = detectSkipBurst(pbEvents, nowMs);
     const pbStats = new Map();
     for (const ev of pbEvents) {
       const sid = String(ev.song_id || '');
@@ -810,6 +814,124 @@ async function getCollabModel() {
     }
   })();
   return collabInFlight;
+}
+
+const sessionModelCache = { model: null, events: [], at: 0 };
+let sessionModelInFlight = null;
+let pgvectorCacheAvailable = true;
+const pendingJioCatalogUpserts = new Map();
+let jioUpsertTimer = null;
+
+function toVectorLiteral(vec) {
+  return '[' + vec.join(',') + ']';
+}
+
+function queueJioCatalogUpsert(song) {
+  if (!pgvectorCacheAvailable || !SUPABASE_URL || !SUPABASE_SERVICE_KEY) return;
+  if (!song || !song.id || !song.file) return;
+  const sid = String(song.id);
+  if (!isJioSaavnId(sid) || pendingJioCatalogUpserts.has(sid)) return;
+  pendingJioCatalogUpserts.set(sid, song);
+  if (pendingJioCatalogUpserts.size >= 40) {
+    flushJioCatalogUpserts();
+  } else if (!jioUpsertTimer) {
+    jioUpsertTimer = setTimeout(flushJioCatalogUpserts, 2500);
+    if (jioUpsertTimer.unref) jioUpsertTimer.unref();
+  }
+}
+
+async function flushJioCatalogUpserts() {
+  if (jioUpsertTimer) {
+    clearTimeout(jioUpsertTimer);
+    jioUpsertTimer = null;
+  }
+  if (!pgvectorCacheAvailable || !pendingJioCatalogUpserts.size) return;
+  const batch = [...pendingJioCatalogUpserts.values()].slice(0, 60);
+  for (const s of batch) pendingJioCatalogUpserts.delete(String(s.id));
+
+  const rows = batch.map((s) => ({
+    song_id: String(s.id),
+    title: String(s.title || 'Untitled'),
+    artist: s.artist || null,
+    album: s.album || null,
+    language: s.language || null,
+    genre: s.genre || null,
+    year: parseInt(s.year, 10) || null,
+    duration: Number(s.duration) || 0,
+    play_count: Number(s.playCount) || 0,
+    cover_url: s.cover || null,
+    file_url: String(s.file),
+    payload: s,
+    embedding: toVectorLiteral(hybridRec.embedSong(s)),
+    updated_at: new Date().toISOString()
+  }));
+
+  try {
+    await supabaseReq('POST', 'jiosaavn_catalog_cache?on_conflict=song_id', rows, {
+      prefer: 'resolution=merge-duplicates,return=minimal'
+    });
+  } catch (err) {
+    if (/42P01|jiosaavn_catalog_cache/i.test(String(err && err.message))) {
+      pgvectorCacheAvailable = false;
+    }
+  }
+}
+
+async function fetchPgvectorCandidates(seeds, negativeSeeds = [], excludeIds = [], matchCount = 80) {
+  if (!pgvectorCacheAvailable || !SUPABASE_URL || !SUPABASE_SERVICE_KEY) return [];
+  if (!Array.isArray(seeds) || !seeds.length) return [];
+  const centroid = hybridRec.averageSeedEmbedding(seeds, negativeSeeds);
+  if (!centroid) return [];
+  try {
+    const rows = await supabasePost('rpc/match_jiosaavn_songs', {
+      query_embedding: toVectorLiteral(centroid),
+      match_count: matchCount,
+      exclude_ids: (excludeIds || []).slice(0, 80).map(String)
+    });
+    if (!Array.isArray(rows)) return [];
+    return rows.map((r) => r && r.payload).filter((s) => s && s.id && s.file);
+  } catch (err) {
+    if (/42P01|42883|match_jiosaavn_songs|jiosaavn_catalog_cache/i.test(String(err && err.message))) {
+      pgvectorCacheAvailable = false;
+    }
+    return [];
+  }
+}
+
+async function getSessionModel(forceRefresh = false) {
+  if (!SUPABASE_URL || !SUPABASE_SERVICE_KEY || !playbackEventsTableAvailable) return null;
+  if (!forceRefresh && sessionModelCache.model && Date.now() - sessionModelCache.at < COLLAB_CACHE_TTL_MS) {
+    return sessionModelCache.model;
+  }
+  if (sessionModelInFlight) return sessionModelInFlight;
+
+  sessionModelInFlight = (async () => {
+    try {
+      const since = new Date(Date.now() - 30 * 86400000).toISOString();
+      const rows = await supabaseGet(
+        `playback_events?select=user_id,song_id,event_type,listened_ms,duration_ms,created_at&created_at=gte.${encodeURIComponent(since)}&order=created_at.desc&limit=8000`
+      ).catch(() => []);
+      const list = Array.isArray(rows) ? rows : [];
+      const model = new SessionModel().fit(list);
+      sessionModelCache.model = model;
+      sessionModelCache.events = list;
+      sessionModelCache.at = Date.now();
+      return model;
+    } catch (_) {
+      return null;
+    } finally {
+      sessionModelInFlight = null;
+    }
+  })();
+  return sessionModelInFlight;
+}
+
+// Nightly Item2Vec + SessionModel refit scheduler (runs every 24h, unref'd).
+if (SUPABASE_URL && SUPABASE_SERVICE_KEY) {
+  const nightlyTimer = setInterval(() => {
+    getSessionModel(true).catch(() => {});
+  }, 24 * 60 * 60 * 1000);
+  if (nightlyTimer.unref) nightlyTimer.unref();
 }
 
 // Inverse-User-Frequency (IUF) weighted cosine similar-listeners rail:
@@ -1523,6 +1645,25 @@ app.get('/api/cache/stats', (req, res) => {
   });
 });
 
+app.get('/api/recommendations/eval', async (req, res) => {
+  try {
+    const sessModel = await getSessionModel();
+    const evalStats = sessModel
+      ? sessModel.evaluateReplay(sessionModelCache.events)
+      : { totalEvents: 0, sessionsCount: 0, transitionsCount: 0 };
+    res.json({
+      sessionModel: evalStats,
+      collab: {
+        loaded: !!collabCache.model,
+        users: collabCache.model ? collabCache.model.usersCount : 0,
+        items: collabCache.model ? collabCache.model.itemsCount : 0
+      }
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 /**
  * POST /api/events/search
  * Log executed search -> search_history and invalidate user search recs cache.
@@ -1782,7 +1923,10 @@ async function fetchJioSongsByIds(ids) {
         const s = jiosaavnToSong(raw);
         if (s && s.id) {
           jioSongCache.set(String(s.id), s, JIO_SONG_CACHE_TTL_MS);
-          if (s.file) out.push(s);
+          if (s.file) {
+            out.push(s);
+            queueJioCatalogUpsert(s);
+          }
         }
       }
     }
@@ -1842,10 +1986,14 @@ app.get('/api/jiosaavn/home', async (req, res) => {
       .slice(0, 4)
       .map((s) => String(s.id));
 
-    const [searchBatches, suggestionBatches, model] = await Promise.all([
+    const [searchBatches, suggestionBatches, model, sessionModel, vectorCandidates] = await Promise.all([
       parallelLimit(queriesToFetch, 4, (q) => jiosaavnSearchSongs(q, 14)),
       parallelLimit(suggestionSeedIds, 3, (sid) => jiosaavnSongSuggestions(sid, 10)),
-      getCollabModel().catch(() => null)
+      getCollabModel().catch(() => null),
+      getSessionModel().catch(() => null),
+      allSeeds.length
+        ? fetchPgvectorCandidates(allSeeds, negativeSeeds, recentPlayedIds, 80)
+        : Promise.resolve([])
     ]);
 
     const seen = new Set();
@@ -1859,15 +2007,25 @@ app.get('/api/jiosaavn/home', async (req, res) => {
       if (!s.file) return;
       const sid = String(s.id);
       jioSongCache.set(sid, s, JIO_SONG_CACHE_TTL_MS);
+      queueJioCatalogUpsert(s);
       if (intoTrending && !trendingSeen.has(sid) && trendingPool.length < 100) {
         trendingSeen.add(sid);
         trendingPool.push(s);
       }
-      if (!seen.has(sid) && !negIdSet.has(sid) && candidatePool.length < 240) {
+      if (!seen.has(sid) && !negIdSet.has(sid) && candidatePool.length < 320) {
         seen.add(sid);
         candidatePool.push(s);
       }
     };
+    if (Array.isArray(vectorCandidates)) {
+      for (const s of vectorCandidates) {
+        const sid = String(s.id);
+        if (!seen.has(sid) && !negIdSet.has(sid) && candidatePool.length < 320) {
+          seen.add(sid);
+          candidatePool.push(s);
+        }
+      }
+    }
     suggestionBatches.forEach((batch) => {
       if (Array.isArray(batch)) for (const r of batch) pushRaw(r, false);
     });
@@ -1878,7 +2036,7 @@ app.get('/api/jiosaavn/home', async (req, res) => {
       for (const r of batch) pushRaw(r, isTrendingQuery);
     });
 
-    // ---------- Collaborative scores (for hybrid fusion + Listeners rail) ----------
+    // ---------- Collaborative + Session Sequence scores ----------
     let alsCollabScores = null;
     if (uid && model) {
       let userAls = model.userRecs(uid, 60, recentPlayedIds);
@@ -1887,6 +2045,16 @@ app.get('/api/jiosaavn/home', async (req, res) => {
       }
       if (userAls.length) {
         alsCollabScores = new Map(userAls.map((r) => [r.id, r.score]));
+      }
+    }
+    if (uid && sessionModel && recentPlayedIds.length) {
+      const sessScores = sessionModel.scoreForSeeds(recentPlayedIds, recentPlayedIds);
+      if (sessScores.size) {
+        if (!alsCollabScores) alsCollabScores = new Map();
+        for (const [sid, sScore] of sessScores) {
+          const prev = alsCollabScores.get(sid);
+          alsCollabScores.set(sid, prev != null ? (0.6 * prev + 0.4 * sScore) : sScore);
+        }
       }
     }
 
@@ -2021,7 +2189,12 @@ app.get('/api/jiosaavn/home', async (req, res) => {
 
     if (!rails.length) throw new Error('No JioSaavn rails could be built');
 
-    const payload = { rails };
+    const rankedRails = rankHomeRails(rails, {
+      hasSkipBurst: !!(signals && signals.hasSkipBurst),
+      hourBucket: hourBucketOf(Date.now()),
+      userHours: (uid && sessionModel && sessionModel.userHours.get(uid)) || null
+    });
+    const payload = { rails: rankedRails };
     recCache.set(cacheKey, payload);
     res.set('x-recs-ms', String(Date.now() - started));
     res.json(payload);
@@ -2046,9 +2219,10 @@ app.get('/api/jiosaavn/radio', async (req, res) => {
       .map((s) => s.trim())
       .filter(Boolean);
 
-    const [signals, model, rawSug, seedFetched] = await Promise.all([
+    const [signals, model, sessionModel, rawSug, seedFetched] = await Promise.all([
       uid ? hydrateUserSignals(uid).catch(() => null) : Promise.resolve(null),
       getCollabModel().catch(() => null),
+      getSessionModel().catch(() => null),
       isJioSaavnId(songId) ? jiosaavnSongSuggestions(songId, 20).catch(() => []) : Promise.resolve([]),
       isJioSaavnId(songId) ? fetchJioSongsByIds([songId]).catch(() => []) : Promise.resolve([])
     ]);
@@ -2073,9 +2247,10 @@ app.get('/api/jiosaavn/radio', async (req, res) => {
     }
     if (!radioQueries.length) radioQueries.push('hindi hits', 'english hits');
 
-    const queryBatches = await parallelLimit([...new Set(radioQueries)].slice(0, 2), 2, (q) =>
-      jiosaavnSearchSongs(q, 14)
-    );
+    const [queryBatches, vectorCandidates] = await Promise.all([
+      parallelLimit([...new Set(radioQueries)].slice(0, 2), 2, (q) => jiosaavnSearchSongs(q, 14)),
+      seedSong ? fetchPgvectorCandidates([seedSong], (signals && signals.negativeSeeds) || [], [...negIds], 40) : Promise.resolve([])
+    ]);
 
     const seen = new Set();
     const pool = [];
@@ -2085,16 +2260,36 @@ app.get('/api/jiosaavn/radio', async (req, res) => {
       if (!s.file || negIds.has(id) || seen.has(id)) return;
       seen.add(id);
       jioSongCache.set(id, s, JIO_SONG_CACHE_TTL_MS);
+      queueJioCatalogUpsert(s);
       pool.push(s);
     };
     if (Array.isArray(rawSug)) rawSug.forEach(addRaw);
     queryBatches.forEach((b) => { if (Array.isArray(b)) b.forEach(addRaw); });
+    if (Array.isArray(vectorCandidates)) {
+      for (const s of vectorCandidates) {
+        const id = String(s.id);
+        if (s.file && !negIds.has(id) && !seen.has(id)) {
+          seen.add(id);
+          pool.push(s);
+        }
+      }
+    }
 
     let collabScores = null;
     if (model) {
       const itemLike = model.itemRecs(songId, 25, [...negIds]);
       if (itemLike.length) {
         collabScores = new Map(itemLike.map((r) => [r.id, r.score]));
+      }
+    }
+    if (sessionModel) {
+      const nextSess = sessionModel.nextFromSeed(songId, [...negIds], 20);
+      if (nextSess.length) {
+        if (!collabScores) collabScores = new Map();
+        for (const r of nextSess) {
+          const prev = collabScores.get(r.id);
+          collabScores.set(r.id, prev != null ? (0.55 * prev + 0.45 * r.score) : r.score);
+        }
       }
     }
 

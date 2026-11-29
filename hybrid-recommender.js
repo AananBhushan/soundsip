@@ -757,9 +757,69 @@ function buildMixes(seeds, candidates, opts = {}) {
   return mixes;
 }
 
+const VECTOR_DIM = 64;
+
+/**
+ * Deterministic 64-D L2-normalized feature-hashed embedding for pgvector storage/querying.
+ */
+function embedSong(song) {
+  const vec = new Float64Array(VECTOR_DIM);
+  const terms = extractWeightedTerms(song);
+  for (const [term, w] of terms) {
+    const h1 = hashString(term);
+    const h2 = hashString(term + '#2');
+    const idx1 = h1 % VECTOR_DIM;
+    const idx2 = h2 % VECTOR_DIM;
+    const sign1 = (h1 & 1) === 0 ? 1 : -1;
+    const sign2 = (h2 & 1) === 0 ? 1 : -1;
+    vec[idx1] += sign1 * w;
+    vec[idx2] += sign2 * w * 0.7;
+  }
+  let norm = 0;
+  for (let i = 0; i < VECTOR_DIM; i++) norm += vec[i] * vec[i];
+  norm = Math.sqrt(norm);
+  const out = new Array(VECTOR_DIM);
+  for (let i = 0; i < VECTOR_DIM; i++) {
+    out[i] = norm > 0 ? Number((vec[i] / norm).toFixed(5)) : 0;
+  }
+  return out;
+}
+
+/**
+ * Builds a weighted Rocchio centroid vector (positive seeds - 0.35 * negative seeds)
+ * formatted for pgvector cosine search.
+ */
+function averageSeedEmbedding(seeds, negativeSeeds = []) {
+  if (!Array.isArray(seeds) || !seeds.length) return null;
+  const centroid = new Float64Array(VECTOR_DIM);
+  for (const s of seeds) {
+    const w = Number(s && s.weight) || 1;
+    const v = embedSong(s);
+    for (let i = 0; i < VECTOR_DIM; i++) centroid[i] += v[i] * w;
+  }
+  if (Array.isArray(negativeSeeds) && negativeSeeds.length) {
+    const negScale = 0.35 / negativeSeeds.length;
+    for (const ns of negativeSeeds) {
+      const v = embedSong(ns);
+      for (let i = 0; i < VECTOR_DIM; i++) centroid[i] -= v[i] * negScale;
+    }
+  }
+  let norm = 0;
+  for (let i = 0; i < VECTOR_DIM; i++) norm += centroid[i] * centroid[i];
+  norm = Math.sqrt(norm);
+  if (norm <= 1e-8) return null;
+  const out = new Array(VECTOR_DIM);
+  for (let i = 0; i < VECTOR_DIM; i++) {
+    out[i] = Number((centroid[i] / norm).toFixed(5));
+  }
+  return out;
+}
+
 module.exports = {
   recommend,
   buildMixes,
+  embedSong,
+  averageSeedEmbedding,
   extractTokens,
   extractWeightedTerms,
   computeIDF,
