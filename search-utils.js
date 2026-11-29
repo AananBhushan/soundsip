@@ -36,10 +36,41 @@ function normalizeText(str) {
     .trim();
 }
 
+// Devanagari (\u0900-\u097F) & Gurmukhi (\u0A00-\u0A7F) -> Latin phonetic transliteration
+// so Hindi/Punjabi script queries match Romanized titles/artists (e.g. "केसरिया" -> "kesariya").
+const INDIC_MAP = {
+  // Devanagari vowels & matras
+  'अ':'a','आ':'aa','इ':'i','ई':'ee','उ':'u','ऊ':'oo','ऋ':'ri','ए':'e','ऐ':'ai','ओ':'o','औ':'au',
+  'ा':'aa','ि':'i','ी':'ee','ु':'u','ू':'oo','ृ':'ri','े':'e','ै':'ai','ो':'o','ौ':'au','ं':'n','ँ':'n','ः':'h','्':'',
+  // Devanagari consonants
+  'क':'k','ख':'kh','ग':'g','घ':'gh','ङ':'ng',
+  'च':'ch','छ':'chh','ज':'j','झ':'jh','ञ':'ny',
+  'ट':'t','ठ':'th','ड':'d','ढ':'dh','ण':'n',
+  'त':'t','थ':'th','द':'d','ध':'dh','न':'n',
+  'प':'p','फ':'ph','ब':'b','भ':'bh','म':'m',
+  'य':'y','र':'r','ल':'l','व':'v','श':'sh','ष':'sh','स':'s','ह':'h',
+  'क़':'k','ख़':'kh','ग़':'g','ज़':'z','ड़':'r','ढ़':'rh','फ़':'f',
+  // Gurmukhi vowels & matras
+  'ਅ':'a','ਆ':'aa','ਇ':'i','ਈ':'ee','ਉ':'u','ਊ':'oo','ਏ':'e','ਐ':'ai','ਓ':'o','ਔ':'au',
+  'ਾ':'aa','ਿ':'i','ੀ':'ee','ੁ':'u','ੂ':'oo','ੇ':'e','ੈ':'ai','ੋ':'o','ੌ':'au','ੰ':'n','ਂ':'n','੍':'','ੱ':'',
+  // Gurmukhi consonants
+  'ਕ':'k','ਖ':'kh','ਗ':'g','ਘ':'gh','ਚ':'ch','ਛ':'chh','ਜ':'j','ਝ':'jh',
+  'ਟ':'t','ਠ':'th','ਡ':'d','ਢ':'dh','ਣ':'n','ਤ':'t','ਥ':'th','ਦ':'d','ਧ':'dh','ਨ':'n',
+  'ਪ':'p','ਫ':'ph','ਬ':'b','ਭ':'bh','ਮ':'m','ਯ':'y','ਰ':'r','ਲ':'l','ਵ':'v','ਸ':'s','ਹ':'h','ਸ਼':'sh','ਜ਼':'z','ਫ਼':'f'
+};
+
+function transliterateIndic(str) {
+  let out = '';
+  for (const ch of String(str || '')) {
+    out += INDIC_MAP[ch] !== undefined ? INDIC_MAP[ch] : ch;
+  }
+  return out;
+}
+
 // Lightweight phonetic normalization for Indic/English music spellings
-// (e.g. "keshariya" == "kesariya", "arijeet" == "arijit", "phir" == "fir").
+// (e.g. "keshariya" == "kesariya" == "केसरिया", "arijeet" == "arijit", "phir" == "fir").
 function phoneticKey(str) {
-  return normalizeText(str)
+  return normalizeText(transliterateIndic(str))
     .replace(/[^a-z0-9]/g, '')
     .replace(/ph/g, 'f')
     .replace(/sh/g, 's')

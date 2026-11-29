@@ -846,33 +846,40 @@ async function flushJioCatalogUpserts() {
     jioUpsertTimer = null;
   }
   if (!pgvectorCacheAvailable || !pendingJioCatalogUpserts.size) return;
-  const batch = [...pendingJioCatalogUpserts.values()].slice(0, 60);
-  for (const s of batch) pendingJioCatalogUpserts.delete(String(s.id));
 
-  const rows = batch.map((s) => ({
-    song_id: String(s.id),
-    title: String(s.title || 'Untitled'),
-    artist: s.artist || null,
-    album: s.album || null,
-    language: s.language || null,
-    genre: s.genre || null,
-    year: parseInt(s.year, 10) || null,
-    duration: Number(s.duration) || 0,
-    play_count: Number(s.playCount) || 0,
-    cover_url: s.cover || null,
-    file_url: String(s.file),
-    payload: s,
-    embedding: toVectorLiteral(hybridRec.embedSong(s)),
-    updated_at: new Date().toISOString()
-  }));
+  while (pendingJioCatalogUpserts.size > 0) {
+    const batch = [...pendingJioCatalogUpserts.values()].slice(0, 120);
+    for (const s of batch) pendingJioCatalogUpserts.delete(String(s.id));
 
-  try {
-    await supabaseReq('POST', 'jiosaavn_catalog_cache?on_conflict=song_id', rows, {
-      prefer: 'resolution=merge-duplicates,return=minimal'
-    });
-  } catch (err) {
-    if (/42P01|jiosaavn_catalog_cache/i.test(String(err && err.message))) {
-      pgvectorCacheAvailable = false;
+    const rows = batch.map((s) => ({
+      song_id: String(s.id),
+      title: String(s.title || 'Untitled'),
+      artist: s.artist || null,
+      album: s.album || null,
+      language: s.language || null,
+      genre: s.genre || null,
+      year: parseInt(s.year, 10) || null,
+      duration: Number(s.duration) || 0,
+      play_count: Number(s.playCount) || 0,
+      cover_url: s.cover || null,
+      file_url: String(s.file),
+      payload: s,
+      embedding: toVectorLiteral(hybridRec.embedSong(s)),
+      updated_at: new Date().toISOString()
+    }));
+
+    try {
+      await supabaseReq('POST', 'jiosaavn_catalog_cache?on_conflict=song_id', rows, {
+        prefer: 'resolution=merge-duplicates,return=minimal'
+      });
+    } catch (err) {
+      const msg = String(err && err.message || err);
+      if (/42P01|jiosaavn_catalog_cache/i.test(msg)) {
+        pgvectorCacheAvailable = false;
+        break;
+      }
+      console.log('[pgvector] upsert batch error:', msg);
+      break;
     }
   }
 }
@@ -1566,6 +1573,7 @@ app.get('/api/search/all', async (req, res) => {
           const mapped = jiosaavnToSong(raw);
           if (mapped && mapped.id && mapped.file) {
             jioSongCache.set(String(mapped.id), mapped, JIO_SONG_CACHE_TTL_MS);
+            queueJioCatalogUpsert(mapped);
           }
           return mapped;
         }).filter((s) => s.file).map(toClientHybridSong)
@@ -1611,18 +1619,27 @@ app.get('/api/search/songs', async (req, res) => {
     ]);
 
     let ordered = rawResults;
-    if (Array.isArray(rawResults) && rawResults.length > 1) {
+    if (Array.isArray(rawResults) && rawResults.length) {
       const taste = signals
         ? buildUserTasteProfile(signals.allSeeds, signals.negativeIds, signals.negativeArtists)
         : null;
       const byId = new Map(rawResults.map((r) => [String(r.id), r]));
-      const mapped = rawResults.map(jiosaavnToSong);
-      const ranked = rankSearchSongs(mapped, query, taste, limit);
-      const rankedIds = new Set(ranked.map((s) => String(s.id)));
-      ordered = [
-        ...ranked.map((s) => byId.get(String(s.id))).filter(Boolean),
-        ...rawResults.filter((r) => !rankedIds.has(String(r.id)))
-      ];
+      const mapped = rawResults.map((r) => {
+        const s = jiosaavnToSong(r);
+        if (s && s.id && s.file) {
+          jioSongCache.set(String(s.id), s, JIO_SONG_CACHE_TTL_MS);
+          queueJioCatalogUpsert(s);
+        }
+        return s;
+      });
+      if (mapped.length > 1) {
+        const ranked = rankSearchSongs(mapped, query, taste, limit);
+        const rankedIds = new Set(ranked.map((s) => String(s.id)));
+        ordered = [
+          ...ranked.map((s) => byId.get(String(s.id))).filter(Boolean),
+          ...rawResults.filter((r) => !rankedIds.has(String(r.id)))
+        ];
+      }
     }
     res.json({ success: true, data: { total: ordered.length, results: ordered } });
   } catch (err) {
@@ -1665,6 +1682,33 @@ app.get('/api/recommendations/eval', async (req, res) => {
         items: collabCache.model ? collabCache.model.itemsCount : 0
       }
     });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/recommendations/backfill-cache', async (req, res) => {
+  try {
+    if (!requireSupabase(res)) return;
+    const [pb, rec, fav, existing] = await Promise.all([
+      supabaseGet('playback_events?select=song_id,song_type&song_type=eq.jiosaavn&limit=1000').catch(() => []),
+      supabaseGet('recently_played?select=song_id,song_type&song_type=eq.jiosaavn&limit=1000').catch(() => []),
+      supabaseGet('favorites?select=song_id,song_type&song_type=eq.jiosaavn&limit=1000').catch(() => []),
+      supabaseGet('jiosaavn_catalog_cache?select=song_id&limit=5000').catch(() => [])
+    ]);
+    const have = new Set((Array.isArray(existing) ? existing : []).map((r) => String(r.song_id)));
+    const want = new Set();
+    for (const arr of [pb, rec, fav]) {
+      if (!Array.isArray(arr)) continue;
+      for (const r of arr) {
+        const sid = String(r && r.song_id || '');
+        if (sid && isJioSaavnId(sid) && !have.has(sid)) want.add(sid);
+      }
+    }
+    const missing = [...want];
+    const hydrated = missing.length ? await fetchJioSongsByIds(missing) : [];
+    await flushJioCatalogUpserts();
+    res.json({ ok: true, missingFound: missing.length, backfilled: hydrated.length });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -1771,18 +1815,35 @@ app.post('/api/events/play', async (req, res) => {
       });
     }
 
+    if (parsedSnap && parsedSnap.file) {
+      queueJioCatalogUpsert(parsedSnap);
+    }
+
     if (SUPABASE_URL && SUPABASE_SERVICE_KEY) {
       if (playbackEventsTableAvailable) {
-        supabasePost('playback_events', {
+        const baseRow = {
           user_id: actor,
           song_id: songId,
           song_type: songType,
           event_type: eventType,
           listened_ms: listenedMs,
           duration_ms: durationMs
-        }).catch((err) => {
-          if (/42P01|playback_events/i.test(String(err && err.message))) {
+        };
+        const fullRow = {
+          ...baseRow,
+          session_id: body.session_id ? String(body.session_id).slice(0, 64) : null,
+          source: body.source ? String(body.source).slice(0, 32) : null,
+          position: Number.isFinite(Number(body.position)) ? Number(body.position) : null,
+          query: body.query ? String(body.query).slice(0, 80) : null
+        };
+        supabasePost('playback_events', fullRow).catch((err) => {
+          const msg = String(err && err.message || err);
+          if (/42P01|playback_events/i.test(msg)) {
             playbackEventsTableAvailable = false;
+          } else if (/42703|column/i.test(msg)) {
+            supabasePost('playback_events', baseRow).catch(() => {});
+          } else {
+            console.log('[playback_events] insert error:', msg);
           }
         });
       }
