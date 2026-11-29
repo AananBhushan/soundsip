@@ -552,9 +552,21 @@ function scorePlaybackEvent(ev, nowMs = Date.now()) {
   if (type === 'complete') {
     return { delta: 1.4 * Math.exp(-ageDays / 21), isInstantSkip: false };
   }
+  if (type === 'repeat') {
+    return { delta: 1.2 * Math.exp(-ageDays / 21), isInstantSkip: false };
+  }
+  if (type === 'download') {
+    return { delta: 1.6 * Math.exp(-ageDays / 30), isInstantSkip: false };
+  }
+  if (type === 'queue') {
+    return { delta: 0.85 * Math.exp(-ageDays / 14), isInstantSkip: false };
+  }
   if (type === 'play') {
     const ratio = duration > 0 ? Math.min(1, Math.max(0.25, listened / duration)) : 0.45;
     return { delta: (0.35 + 0.35 * ratio) * Math.exp(-ageDays / 14), isInstantSkip: false };
+  }
+  if (type === 'dislike') {
+    return { delta: -1.8 * Math.exp(-ageDays / 30), isInstantSkip: true };
   }
   if (type === 'skip') {
     const isInstant = listened > 0 && listened < 5000;
@@ -630,9 +642,9 @@ async function hydrateUserSignals(uid, catalogInput = null) {
       const { delta, isInstantSkip } = scorePlaybackEvent(ev, nowMs);
       st.netScore += delta;
       if (ev.event_type === 'play') st.plays += 1;
-      else if (ev.event_type === 'complete') st.completes += 1;
-      else if (ev.event_type === 'skip') {
-        st.skips += 1;
+      else if (ev.event_type === 'complete' || ev.event_type === 'repeat') st.completes += 1;
+      else if (ev.event_type === 'skip' || ev.event_type === 'dislike') {
+        st.skips += ev.event_type === 'dislike' ? 2 : 1;
         if (isInstantSkip) st.instantSkips += 1;
       }
     }
@@ -1522,6 +1534,7 @@ app.post('/api/events/search', async (req, res) => {
     if (!rawQuery) return res.status(400).json({ error: 'query is required' });
 
     const clickedId = body.clicked_id ? String(body.clicked_id).trim() : '';
+    const clickedRank = Math.max(0, Number(body.clicked_rank) || 0);
     if (clickedId) {
       const normQ = normalizeText(rawQuery);
       let map = searchCtrMap.get(normQ);
@@ -1529,11 +1542,12 @@ app.post('/api/events/search', async (req, res) => {
         map = new Map();
         searchCtrMap.set(normQ, map);
       }
-      map.set(clickedId, (map.get(clickedId) || 0) + 1);
+      const rankWeight = 1 + Math.min(0.5, clickedRank * 0.1);
+      map.set(clickedId, (map.get(clickedId) || 0) + rankWeight);
     }
 
     const user_id = await resolveActor(req, body);
-    if (SUPABASE_URL && SUPABASE_SERVICE_KEY) {
+    if (!clickedId && SUPABASE_URL && SUPABASE_SERVICE_KEY) {
       try {
         await supabasePost('search_history', { user_id, query: rawQuery });
       } catch (err) { /* best effort */ }
@@ -1579,30 +1593,33 @@ app.post('/api/events/play', async (req, res) => {
     const songType = String(body.song_type || (isJioSaavnId(songId) ? 'jiosaavn' : 'library'));
     const listenedMs = Math.max(0, Math.round(Number(body.listened_ms) || 0));
     const durationMs = Math.max(0, Math.round(Number(body.duration_ms) || 0));
-    if (!actor || !songId || !['play', 'complete', 'skip'].includes(eventType)) {
+    const validEvents = ['play', 'complete', 'skip', 'dislike', 'queue', 'repeat', 'download'];
+    if (!actor || !songId || !validEvents.includes(eventType)) {
       return res.status(400).json({ error: 'user_id, song_id, and valid event_type are required' });
     }
 
     const state = getOrCreateSessionSignals(actor);
     const parsedSnap = snapshotRowToSong(songId, songType, body.song_snapshot, new Map());
 
-    if (eventType === 'skip') {
+    if (eventType === 'skip' || eventType === 'dislike') {
       const prev = state.skips.get(songId) || { song: parsedSnap, count: 0, at: 0 };
-      state.skips.set(songId, { song: parsedSnap || prev.song, count: prev.count + 1, at: Date.now() });
+      const bump = eventType === 'dislike' ? 2 : 1;
+      state.skips.set(songId, { song: parsedSnap || prev.song, count: prev.count + bump, at: Date.now() });
       if (parsedSnap) {
         for (const a of artistList(parsedSnap)) {
           const ak = normalizeText(a);
-          if (ak) state.skippedArtists.set(ak, (state.skippedArtists.get(ak) || 0) + 1);
+          if (ak) state.skippedArtists.set(ak, (state.skippedArtists.get(ak) || 0) + bump);
         }
       }
       recCache.delete('jhome:' + actor);
+      recCache.delete('recs:' + actor);
     } else {
       state.skips.delete(songId);
       const prev = state.plays.get(songId) || { song: parsedSnap, count: 0, completed: false, lastAt: 0 };
       state.plays.set(songId, {
         song: parsedSnap || prev.song,
         count: prev.count + 1,
-        completed: prev.completed || eventType === 'complete',
+        completed: prev.completed || eventType === 'complete' || eventType === 'repeat',
         lastAt: Date.now()
       });
     }
