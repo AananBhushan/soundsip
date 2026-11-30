@@ -1802,26 +1802,30 @@ async function warmJioCatalog() {
   if (warmCatalogInFlight) return warmCatalogInFlight;
   warmCatalogInFlight = (async () => {
     const started = Date.now();
-    const batches = await parallelLimit(WARM_CATALOG_QUERIES, 5, (q) =>
-      jiosaavnSearchSongs(q, 40).catch(() => [])
-    );
-    const collected = new Map();
+    const batches = await parallelLimit(WARM_CATALOG_QUERIES, 2, async (q) => {
+      const rows = await jiosaavnSearchSongs(q, 25).catch(() => []);
+      await new Promise((r) => setTimeout(r, 120));
+      return rows;
+    });
+    const seenIds = new Set();
     for (const batch of batches) {
       if (!Array.isArray(batch)) continue;
       for (const raw of batch) {
         const s = jiosaavnToSong(raw);
         if (s && s.id && s.file) {
           const sid = String(s.id);
-          if (!collected.has(sid)) {
-            collected.set(sid, s);
-            jioSongCache.set(sid, s, JIO_SONG_CACHE_TTL_MS);
+          if (!seenIds.has(sid)) {
+            seenIds.add(sid);
             queueJioCatalogUpsert(s);
           }
         }
       }
+      if (pendingJioCatalogUpserts.size >= 80) {
+        await flushJioCatalogUpserts();
+      }
     }
     await flushJioCatalogUpserts();
-    return { ok: true, fetchedUnique: collected.size, ms: Date.now() - started };
+    return { ok: true, fetchedUnique: seenIds.size, ms: Date.now() - started };
   })().finally(() => {
     warmCatalogInFlight = null;
   });
@@ -1837,17 +1841,17 @@ app.post('/api/recommendations/warm-catalog', async (req, res) => {
   }
 });
 
-// Auto-warm jiosaavn_catalog_cache in background 15s after startup if under 2,500 rows.
+// Auto-warm jiosaavn_catalog_cache gently 45s after startup if under 1,500 rows (Render free-tier safe).
 if (SUPABASE_URL && SUPABASE_SERVICE_KEY) {
   const t = setTimeout(async () => {
     try {
-      const sample = await supabaseGet('jiosaavn_catalog_cache?select=song_id&limit=2500').catch(() => []);
-      if (Array.isArray(sample) && sample.length < 2500) {
+      const sample = await supabaseGet('jiosaavn_catalog_cache?select=song_id&limit=1500').catch(() => []);
+      if (Array.isArray(sample) && sample.length < 1500) {
         const res = await warmJioCatalog();
         console.log('[pgvector] auto-warm catalog:', JSON.stringify(res));
       }
     } catch (_) {}
-  }, 15000);
+  }, 45000);
   if (t.unref) t.unref();
 }
 
