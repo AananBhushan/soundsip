@@ -2898,6 +2898,105 @@ app.get('/api/auth/me', async (req, res) => {
   }
 });
 
+// Verify and refresh a batch of saved client accounts (for multi-account switcher).
+app.post('/api/auth/accounts/verify', async (req, res) => {
+  try {
+    if (!requireSupabase(res)) return;
+    const list = Array.isArray(req.body && req.body.accounts) ? req.body.accounts.slice(0, 10) : [];
+    const results = await Promise.all(list.map(async (item) => {
+      let accessToken = String(item && item.access_token || '').trim();
+      let refreshToken = String(item && item.refresh_token || '').trim();
+      let user = null;
+
+      if (accessToken) {
+        const uRes = await fetch(SUPABASE_URL + '/auth/v1/user', {
+          headers: goTrueHeaders('Bearer ' + accessToken)
+        }).catch(() => null);
+        if (uRes && uRes.ok) user = await uRes.json().catch(() => null);
+      }
+      if ((!user || !user.id) && refreshToken) {
+        const gtRes = await fetch(SUPABASE_URL + '/auth/v1/token?grant_type=refresh_token', {
+          method: 'POST',
+          headers: goTrueHeaders(),
+          body: JSON.stringify({ refresh_token: refreshToken })
+        }).catch(() => null);
+        if (gtRes && gtRes.ok) {
+          const body = await gtRes.json().catch(() => ({}));
+          if (body.user && body.user.id && body.access_token) {
+            user = body.user;
+            accessToken = body.access_token;
+            refreshToken = body.refresh_token || refreshToken;
+          }
+        }
+      }
+      if (!user || !user.id) {
+        return { user_id: item && item.user_id || null, valid: false };
+      }
+      const rows = await supabaseGet(
+        'profiles?select=username,is_admin&id=eq.' + encodeURIComponent(user.id) + '&limit=1'
+      ).catch(() => []);
+      const profile = (Array.isArray(rows) && rows[0]) || null;
+      return {
+        user_id: user.id,
+        email: user.email || null,
+        profile,
+        access_token: accessToken,
+        refresh_token: refreshToken || null,
+        valid: true
+      };
+    }));
+    res.json({ accounts: results });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Switch active account session (validates/refreshes target token and returns profile).
+app.post('/api/auth/switch', async (req, res) => {
+  try {
+    if (!requireSupabase(res)) return;
+    let accessToken = String((req.body && req.body.access_token) || '').trim();
+    let refreshToken = String((req.body && req.body.refresh_token) || '').trim();
+    if (!accessToken && !refreshToken) {
+      return res.status(400).json({ error: 'access_token or refresh_token is required.' });
+    }
+    let user = null;
+    if (accessToken) {
+      const uRes = await fetch(SUPABASE_URL + '/auth/v1/user', {
+        headers: goTrueHeaders('Bearer ' + accessToken)
+      }).catch(() => null);
+      if (uRes && uRes.ok) user = await uRes.json().catch(() => null);
+    }
+    if ((!user || !user.id) && refreshToken) {
+      const gtRes = await fetch(SUPABASE_URL + '/auth/v1/token?grant_type=refresh_token', {
+        method: 'POST',
+        headers: goTrueHeaders(),
+        body: JSON.stringify({ refresh_token: refreshToken })
+      });
+      const body = await gtRes.json().catch(() => ({}));
+      if (!gtRes.ok || !body.user || !body.access_token) {
+        return res.status(401).json({ error: 'Target account session expired. Please log in again.' });
+      }
+      user = body.user;
+      accessToken = body.access_token;
+      refreshToken = body.refresh_token || refreshToken;
+    }
+    if (!user || !user.id) return res.status(401).json({ error: 'Not authenticated' });
+    const rows = await supabaseGet(
+      'profiles?select=username,is_admin&id=eq.' + encodeURIComponent(user.id) + '&limit=1'
+    ).catch(() => []);
+    const profile = (Array.isArray(rows) && rows[0]) || null;
+    invalidateUserRecs(user.id);
+    res.json({
+      user,
+      profile,
+      session: { access_token: accessToken, refresh_token: refreshToken || null }
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 app.get('/api/auth/username-available', async (req, res) => {
   try {
     if (!requireSupabase(res)) return;
