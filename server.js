@@ -3013,6 +3013,130 @@ app.get('/api/auth/username-available', async (req, res) => {
   }
 });
 
+// ---------- Profile Management ----------
+
+app.put('/api/auth/profile', async (req, res) => {
+  try {
+    if (!requireSupabase(res)) return;
+    const user = await getAuthedUser(req);
+    if (!user) return res.status(401).json({ error: 'Not authenticated' });
+    const username = String(req.body && req.body.username || '').toLowerCase().trim();
+    if (!/^[a-z0-9_]{3,20}$/.test(username)) {
+      return res.status(400).json({ error: 'Username must be 3-20 lowercase letters, numbers, or underscores' });
+    }
+    const existing = await supabaseGet(
+      'profiles?select=id&username=eq.' + encodeURIComponent(username) + '&id=neq.' + encodeURIComponent(user.id) + '&limit=1'
+    );
+    if (Array.isArray(existing) && existing.length > 0) {
+      return res.status(409).json({ error: 'Username is already taken' });
+    }
+    const up = await supabaseReq(
+      'POST',
+      'profiles?on_conflict=id',
+      { id: user.id, username },
+      { prefer: 'resolution=merge-duplicates,return=representation' }
+    );
+    if (!up.ok) {
+      return res.status(up.status || 500).json({ error: (up.body && up.body.message) || up.text || 'Failed to update profile' });
+    }
+    const profile = (Array.isArray(up.body) && up.body[0]) || { username, is_admin: false };
+    res.json({ user, profile });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ---------- Multi-Device Session Management ----------
+
+function isMissingDevicesTable(r) {
+  if (!r) return false;
+  const txt = String(r.text || (r.body && r.body.message) || '');
+  return r.status === 404 || /user_devices|PGRST205|42P01/i.test(txt);
+}
+
+app.post('/api/auth/devices/register', async (req, res) => {
+  try {
+    if (!requireSupabase(res)) return;
+    const user = await getAuthedUser(req);
+    if (!user) return res.status(401).json({ error: 'Not authenticated' });
+    const body = req.body || {};
+    const deviceId = String(body.device_id || '').trim().slice(0, 128);
+    if (!deviceId) return res.status(400).json({ error: 'device_id is required' });
+    const deviceName = String(body.device_name || 'Unknown device').trim().slice(0, 120) || 'Unknown device';
+    const platform = String(body.platform || 'android').trim().slice(0, 40) || 'android';
+    const appVersion = body.app_version ? String(body.app_version).trim().slice(0, 40) : null;
+    const ip = String(req.headers['x-forwarded-for'] || req.ip || '').split(',')[0].trim().slice(0, 64) || null;
+
+    const r = await supabaseReq(
+      'POST',
+      'user_devices?on_conflict=user_id,device_id',
+      {
+        user_id: user.id,
+        device_id: deviceId,
+        device_name: deviceName,
+        platform,
+        app_version: appVersion,
+        ip_address: ip,
+        last_seen_at: new Date().toISOString(),
+        revoked: false
+      },
+      { prefer: 'resolution=merge-duplicates,return=representation' }
+    );
+    if (!r.ok) {
+      if (isMissingDevicesTable(r)) return res.json({ ok: true, migrationRequired: true });
+      return res.status(r.status || 500).json({ error: (r.body && r.body.message) || r.text || 'Failed to register device' });
+    }
+    const device = (Array.isArray(r.body) && r.body[0]) || null;
+    res.json({ ok: true, device });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/auth/devices', async (req, res) => {
+  try {
+    if (!requireSupabase(res)) return;
+    const user = await getAuthedUser(req);
+    if (!user) return res.status(401).json({ error: 'Not authenticated' });
+    const r = await supabaseReq(
+      'GET',
+      'user_devices?select=id,device_id,device_name,platform,app_version,ip_address,last_seen_at,created_at,revoked' +
+        '&user_id=eq.' + encodeURIComponent(user.id) +
+        '&revoked=eq.false&order=last_seen_at.desc'
+    );
+    if (!r.ok) {
+      if (isMissingDevicesTable(r)) return res.json({ devices: [], migrationRequired: true });
+      return res.status(r.status || 500).json({ error: (r.body && r.body.message) || r.text || 'Failed to list devices' });
+    }
+    res.json({ devices: Array.isArray(r.body) ? r.body : [] });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.delete('/api/auth/devices/:deviceId', async (req, res) => {
+  try {
+    if (!requireSupabase(res)) return;
+    const user = await getAuthedUser(req);
+    if (!user) return res.status(401).json({ error: 'Not authenticated' });
+    const deviceId = String(req.params.deviceId || '').trim();
+    if (!deviceId) return res.status(400).json({ error: 'deviceId is required' });
+    const others = String(req.query.others || '') === 'true';
+    const filter = others
+      ? 'user_id=eq.' + encodeURIComponent(user.id) + '&device_id=neq.' + encodeURIComponent(deviceId) + '&revoked=eq.false'
+      : 'user_id=eq.' + encodeURIComponent(user.id) + '&device_id=eq.' + encodeURIComponent(deviceId);
+
+    const r = await supabaseReq('PATCH', 'user_devices?' + filter, { revoked: true });
+    if (!r.ok) {
+      if (isMissingDevicesTable(r)) return res.json({ ok: true, migrationRequired: true });
+      return res.status(r.status || 500).json({ error: (r.body && r.body.message) || r.text || 'Failed to revoke device' });
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // ---------- Library songs (uploader-facing richer shape) ----------
 
 function toClientLibrarySong(row) {
