@@ -2793,19 +2793,153 @@ app.post('/api/auth/signout', async (req, res) => {
 app.post('/api/auth/reset-password', async (req, res) => {
   try {
     if (!requireSupabase(res)) return;
-    const { email } = req.body || {};
+    const { email, redirect_to } = req.body || {};
     if (!EMAIL_RE.test(String(email || ''))) {
       return res.status(400).json({ error: 'Please enter a valid email address.' });
     }
-    await fetch(SUPABASE_URL + '/auth/v1/recover', {
+    const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
+    const host = req.get('host');
+    const redirectTo = redirect_to || (host ? `${proto}://${host}/reset-password` : undefined);
+    const gtRes = await fetch(SUPABASE_URL + '/auth/v1/recover', {
       method: 'POST',
       headers: goTrueHeaders(),
-      body: JSON.stringify({ email })
+      body: JSON.stringify(redirectTo ? { email, redirect_to: redirectTo } : { email })
     });
+    if (!gtRes.ok) {
+      const body = await gtRes.json().catch(() => ({}));
+      return res.status(gtRes.status || 400).json({
+        error: body.msg || body.error_description || body.message || 'Could not send reset email.'
+      });
+    }
     res.json({ ok: true });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
+});
+
+app.post('/api/auth/reset-password/confirm', async (req, res) => {
+  try {
+    if (!requireSupabase(res)) return;
+    const { token_hash, type, access_token, password } = req.body || {};
+    if (String(password || '').length < 6) {
+      return res.status(400).json({ error: 'Password must be at least 6 characters.' });
+    }
+    let bearer = access_token ? `Bearer ${access_token}` : req.headers.authorization;
+    if (!bearer && token_hash) {
+      const vRes = await fetch(SUPABASE_URL + '/auth/v1/verify', {
+        method: 'POST',
+        headers: goTrueHeaders(),
+        body: JSON.stringify({ token_hash, type: type || 'recovery' })
+      });
+      const vBody = await vRes.json().catch(() => ({}));
+      if (!vRes.ok || !vBody.access_token) {
+        return res.status(vRes.status || 400).json({
+          error: vBody.msg || vBody.error_description || vBody.message || 'Reset link is invalid or expired.'
+        });
+      }
+      bearer = `Bearer ${vBody.access_token}`;
+    }
+    if (!bearer) {
+      return res.status(400).json({ error: 'Missing recovery token. Open the link from your email again.' });
+    }
+    const gtRes = await fetch(SUPABASE_URL + '/auth/v1/user', {
+      method: 'PUT',
+      headers: goTrueHeaders(bearer),
+      body: JSON.stringify({ password })
+    });
+    const body = await gtRes.json().catch(() => ({}));
+    if (!gtRes.ok) {
+      return res.status(gtRes.status || 400).json({
+        error: body.msg || body.error_description || body.message || 'Could not update password.'
+      });
+    }
+    res.json({ ok: true, user: body || null });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+const RESET_PASSWORD_HTML = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Reset Password • SoundSip</title>
+  <style>
+    :root { color-scheme: dark; }
+    body { margin:0; min-height:100vh; display:grid; place-items:center; background:#0b0b10; color:#f4f4f7; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; padding:20px; }
+    .card { width:100%; max-width:400px; background:#15151f; border:1px solid #2a2a3d; border-radius:18px; padding:26px; box-sizing:border-box; }
+    h1 { margin:0 0 6px; font-size:22px; }
+    p { margin:0 0 18px; color:#a6a6b8; font-size:14px; line-height:1.45; }
+    label { display:block; font-size:13px; color:#c8c8d8; margin:12px 0 6px; }
+    input { width:100%; box-sizing:border-box; padding:12px 14px; border-radius:10px; border:1px solid #323248; background:#0e0e16; color:#fff; font-size:15px; outline:none; }
+    input:focus { border-color:#9b6dff; }
+    button { margin-top:18px; width:100%; padding:12px 16px; border:0; border-radius:999px; background:#8b5cf6; color:#fff; font-weight:600; font-size:15px; cursor:pointer; }
+    button:disabled { opacity:.6; cursor:not-allowed; }
+    .msg { margin-top:14px; font-size:13px; padding:10px 12px; border-radius:10px; display:none; }
+    .msg.err { display:block; background:rgba(239,68,68,.15); color:#fca5a5; border:1px solid rgba(239,68,68,.35); }
+    .msg.ok { display:block; background:rgba(34,197,94,.15); color:#86efac; border:1px solid rgba(34,197,94,.35); }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Reset password</h1>
+    <p>Choose a new password for your SoundSip account.</p>
+    <form id="resetForm">
+      <label for="pw">New password</label>
+      <input id="pw" type="password" minlength="6" required placeholder="At least 6 characters" />
+      <label for="pw2">Confirm new password</label>
+      <input id="pw2" type="password" minlength="6" required placeholder="Re-enter password" />
+      <button id="submitBtn" type="submit">Update password</button>
+    </form>
+    <div id="msg" class="msg"></div>
+  </div>
+  <script>
+    const hash = new URLSearchParams(location.hash.replace(/^#/, ''));
+    const qs = new URLSearchParams(location.search);
+    const accessToken = hash.get('access_token') || qs.get('access_token');
+    const tokenHash = qs.get('token_hash');
+    const type = hash.get('type') || qs.get('type') || 'recovery';
+    const msgEl = document.getElementById('msg');
+    const form = document.getElementById('resetForm');
+    const btn = document.getElementById('submitBtn');
+    function show(text, ok) {
+      msgEl.textContent = text;
+      msgEl.className = 'msg ' + (ok ? 'ok' : 'err');
+    }
+    if (!accessToken && !tokenHash) {
+      show('Invalid or missing reset token. Request a new reset link from the SoundSip app.', false);
+    }
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const p1 = document.getElementById('pw').value;
+      const p2 = document.getElementById('pw2').value;
+      if (p1.length < 6) return show('Password must be at least 6 characters.', false);
+      if (p1 !== p2) return show('Passwords do not match.', false);
+      btn.disabled = true;
+      try {
+        const res = await fetch('/api/auth/reset-password/confirm', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ access_token: accessToken, token_hash: tokenHash, type, password: p1 })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) return show(data.error || 'Could not update password.', false);
+        show('Password updated! You can now return to SoundSip and sign in.', true);
+        form.reset();
+      } catch (err) {
+        show(err.message || 'Network error.', false);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>`;
+
+app.get(['/reset-password', '/auth/reset-password'], (_req, res) => {
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.send(RESET_PASSWORD_HTML);
 });
 
 app.post('/api/auth/refresh', async (req, res) => {
