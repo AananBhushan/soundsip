@@ -1783,6 +1783,74 @@ app.post('/api/recommendations/backfill-cache', async (req, res) => {
   }
 });
 
+const WARM_CATALOG_QUERIES = [
+  'hindi hits', 'arijit singh', 'pritam', 'shreya ghoshal', 'atif aslam',
+  'punjabi hits', 'diljit dosanjh', 'karan aujla', 'ap dhillon', 'sidhu moose wala',
+  'tamil hits', 'anirudh ravichander', 'ar rahman', 'telugu hits', 'thaman s',
+  'english hits', 'pop hits', 'hip hop', 'lofi chill', 'romantic hindi',
+  'bollywood 90s', 'retro hindi', 'party songs', 'workout', 'sad songs',
+  'bengali hits', 'marathi hits', 'kannada hits', 'malayalam hits', 'indie india',
+  'sufi', 'indian hip hop', 'badshah', 'jubin nautiyal', 'vishal mishra',
+  'kpop', 'rock classics', 'edm', '2024 hits', '2025 hits'
+];
+
+let warmCatalogInFlight = null;
+async function warmJioCatalog() {
+  if (!pgvectorCacheAvailable || !SUPABASE_URL || !SUPABASE_SERVICE_KEY) {
+    return { skipped: true, reason: 'db_unavailable' };
+  }
+  if (warmCatalogInFlight) return warmCatalogInFlight;
+  warmCatalogInFlight = (async () => {
+    const started = Date.now();
+    const batches = await parallelLimit(WARM_CATALOG_QUERIES, 5, (q) =>
+      jiosaavnSearchSongs(q, 40).catch(() => [])
+    );
+    const collected = new Map();
+    for (const batch of batches) {
+      if (!Array.isArray(batch)) continue;
+      for (const raw of batch) {
+        const s = jiosaavnToSong(raw);
+        if (s && s.id && s.file) {
+          const sid = String(s.id);
+          if (!collected.has(sid)) {
+            collected.set(sid, s);
+            jioSongCache.set(sid, s, JIO_SONG_CACHE_TTL_MS);
+            queueJioCatalogUpsert(s);
+          }
+        }
+      }
+    }
+    await flushJioCatalogUpserts();
+    return { ok: true, fetchedUnique: collected.size, ms: Date.now() - started };
+  })().finally(() => {
+    warmCatalogInFlight = null;
+  });
+  return warmCatalogInFlight;
+}
+
+app.post('/api/recommendations/warm-catalog', async (req, res) => {
+  try {
+    const result = await warmJioCatalog();
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Auto-warm jiosaavn_catalog_cache in background 15s after startup if under 2,500 rows.
+if (SUPABASE_URL && SUPABASE_SERVICE_KEY) {
+  const t = setTimeout(async () => {
+    try {
+      const sample = await supabaseGet('jiosaavn_catalog_cache?select=song_id&limit=2500').catch(() => []);
+      if (Array.isArray(sample) && sample.length < 2500) {
+        const res = await warmJioCatalog();
+        console.log('[pgvector] auto-warm catalog:', JSON.stringify(res));
+      }
+    } catch (_) {}
+  }, 15000);
+  if (t.unref) t.unref();
+}
+
 /**
  * POST /api/events/search
  * Log executed search -> search_history and invalidate user search recs cache.
