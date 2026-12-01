@@ -11,6 +11,8 @@
      7. Offline replay evaluation (completion rate, early-skip rate, Hit@10)
    ============================================ */
 
+const feedback = require('./feedback');
+
 'use strict';
 
 const SESSION_GAP_MS = 30 * 60 * 1000; // 30 minutes
@@ -65,10 +67,7 @@ function hourBucketOf(dateMs) {
 }
 
 function isPositiveEvent(ev) {
-  const t = String(ev && ev.event_type || '').toLowerCase();
-  if (t === 'complete' || t === 'repeat' || t === 'queue' || t === 'download') return 1.0;
-  if (t === 'play') return 0.55;
-  return 0;
+  return feedback.positiveStrength(ev);
 }
 
 function isEarlySkip(ev) {

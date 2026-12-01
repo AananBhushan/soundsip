@@ -24,6 +24,7 @@ const hybridRec = require('./hybrid-recommender');
 const collabRec = require('./collaborative-recommender');
 // Session sequence (Markov + Item2Vec + co-occurrence) & contextual bandit rail ranker.
 const { SessionModel, detectSkipBurst, rankHomeRails, hourBucketOf } = require('./session-recommender');
+const feedback = require('./feedback');
 // Lexical, fuzzy, phonetic, and personalized search helpers.
 const {
   decodeEntities,
@@ -571,37 +572,33 @@ function snapshotRowToSong(songId, songType, snap, catalogById) {
 }
 
 function scorePlaybackEvent(ev, nowMs = Date.now()) {
-  const type = String(ev && ev.event_type || '').toLowerCase();
   const ageMs = ev && ev.created_at ? Math.max(0, nowMs - Date.parse(ev.created_at)) : 0;
   const ageDays = Number.isFinite(ageMs) ? ageMs / 86400000 : 7;
-  const listened = Number(ev && ev.listened_ms) || 0;
-  const duration = Number(ev && ev.duration_ms) || 0;
+  const c = feedback.classifyEvent(ev);
+  const type = String(ev && ev.event_type || '').toLowerCase();
+  return {
+    delta: c.weight * Math.exp(-ageDays / c.halfLifeDays),
+    // taps and dislikes feed skip-burst / rail statistics even though taps carry no song-level weight
+    isInstantSkip: c.tap || type === 'dislike',
+    tap: c.tap,
+    kind: c.kind
+  };
+}
 
-  if (type === 'complete') {
-    return { delta: 1.4 * Math.exp(-ageDays / 21), isInstantSkip: false };
+// playback_events reader that also selects `ended_by` when migration-feedback-v4 is applied
+// and transparently falls back to the old column list when it is not.
+let playbackEndedByAvailable = true;
+async function pbEventsGet(cols, tail) {
+  const ext = playbackEndedByAvailable ? ',ended_by' : '';
+  try {
+    return await supabaseGet(`playback_events?select=${cols}${ext}${tail}`);
+  } catch (err) {
+    if (ext && /42703|PGRST204|column/i.test(String(err && err.message))) {
+      playbackEndedByAvailable = false;
+      return supabaseGet(`playback_events?select=${cols}${tail}`);
+    }
+    throw err;
   }
-  if (type === 'repeat') {
-    return { delta: 1.2 * Math.exp(-ageDays / 21), isInstantSkip: false };
-  }
-  if (type === 'download') {
-    return { delta: 1.6 * Math.exp(-ageDays / 30), isInstantSkip: false };
-  }
-  if (type === 'queue') {
-    return { delta: 0.85 * Math.exp(-ageDays / 14), isInstantSkip: false };
-  }
-  if (type === 'play') {
-    const ratio = duration > 0 ? Math.min(1, Math.max(0.25, listened / duration)) : 0.45;
-    return { delta: (0.35 + 0.35 * ratio) * Math.exp(-ageDays / 14), isInstantSkip: false };
-  }
-  if (type === 'dislike') {
-    return { delta: -1.8 * Math.exp(-ageDays / 30), isInstantSkip: true };
-  }
-  if (type === 'skip') {
-    const isInstant = listened > 0 && listened < 5000;
-    const penalty = isInstant ? 0.9 : 0.4;
-    return { delta: -penalty * Math.exp(-ageDays / 10), isInstantSkip: isInstant };
-  }
-  return { delta: 0, isInstantSkip: false };
 }
 
 async function hydrateUserSignals(uid, catalogInput = null) {
@@ -643,8 +640,9 @@ async function hydrateUserSignals(uid, catalogInput = null) {
     ];
     if (playbackEventsTableAvailable) {
       tasks.push(
-        supabaseGet(
-          `playback_events?select=song_id,song_type,event_type,listened_ms,duration_ms,created_at&user_id=eq.${encodeURIComponent(uid)}&order=created_at.desc&limit=500`
+        pbEventsGet(
+          'song_id,song_type,event_type,listened_ms,duration_ms,created_at',
+          `&user_id=eq.${encodeURIComponent(uid)}&order=created_at.desc&limit=500`
         ).catch((err) => {
           if (isMissingDbObject(err)) {
             playbackEventsTableAvailable = false;
@@ -669,12 +667,15 @@ async function hydrateUserSignals(uid, catalogInput = null) {
         st = { netScore: 0, plays: 0, completes: 0, skips: 0, instantSkips: 0 };
         pbStats.set(sid, st);
       }
-      const { delta, isInstantSkip } = scorePlaybackEvent(ev, nowMs);
+      const { delta, isInstantSkip, tap, kind } = scorePlaybackEvent(ev, nowMs);
       st.netScore += delta;
-      if (ev.event_type === 'play') st.plays += 1;
-      else if (ev.event_type === 'complete' || ev.event_type === 'repeat') st.completes += 1;
+      if (ev.event_type === 'play') {
+        st.plays += 1;
+        if (kind === 'negative') st.skips += 1; // listened a while, then left
+      } else if (ev.event_type === 'complete' || ev.event_type === 'repeat') st.completes += 1;
       else if (ev.event_type === 'skip' || ev.event_type === 'dislike') {
-        st.skips += ev.event_type === 'dislike' ? 2 : 1;
+        if (ev.event_type === 'dislike') st.skips += 2;
+        else if (!tap) st.skips += 1; // a tap-skip is not evidence the user dislikes the song
         if (isInstantSkip) st.instantSkips += 1;
       }
     }
@@ -779,7 +780,7 @@ async function getCollabModel() {
       const now = Date.now();
       const since = new Date(now - 30 * 86400000).toISOString();
       const pbTask = playbackEventsTableAvailable
-        ? supabaseGet(`playback_events?select=user_id,song_id,event_type,listened_ms,duration_ms,created_at&created_at=gte.${encodeURIComponent(since)}&limit=8000`).catch(() => [])
+        ? pbEventsGet('user_id,song_id,event_type,listened_ms,duration_ms,created_at', `&created_at=gte.${encodeURIComponent(since)}&limit=8000`).catch(() => [])
         : Promise.resolve([]);
       const [recent, favs, pbRows] = await Promise.all([
         supabaseGet(`recently_played?select=user_id,song_id,played_at&played_at=gte.${encodeURIComponent(since)}&limit=8000`),
@@ -988,8 +989,9 @@ async function getSessionModel(forceRefresh = false) {
   sessionModelInFlight = (async () => {
     try {
       const since = new Date(Date.now() - 30 * 86400000).toISOString();
-      const rows = await supabaseGet(
-        `playback_events?select=user_id,song_id,event_type,listened_ms,duration_ms,created_at&created_at=gte.${encodeURIComponent(since)}&order=created_at.desc&limit=8000`
+      const rows = await pbEventsGet(
+        'user_id,song_id,event_type,listened_ms,duration_ms,created_at',
+        `&created_at=gte.${encodeURIComponent(since)}&order=created_at.desc&limit=8000`
       ).catch(() => []);
       const list = Array.isArray(rows) ? rows : [];
       const model = new SessionModel().fit(list);
@@ -1916,6 +1918,63 @@ app.delete('/api/events/search', async (req, res) => {
  * Implicit engagement telemetry (`play`, `complete`, `skip`) so skips demote
  * undesired tracks via negative seeds and completions/repeats strengthen taste.
  */
+const LISTEN_ENDINGS = ['complete', 'skip', 'next', 'stop', 'abandon', 'error'];
+
+// Final outcome of a listen. The app logs `play` at ~25 s; call this when the track ends or is
+// left, with the FINAL listened_ms. It finalises the matching `play` row (by play_id, or the
+// latest unfinished play of this song in the last 60 min) so "listened a while, then left"
+// becomes a real negative and finished listens are not double counted.
+app.post('/api/events/listen-end', async (req, res) => {
+  try {
+    const body = req.body || {};
+    const actor = await resolveActor(req, body);
+    const songId = body.song_id != null ? String(body.song_id).trim() : '';
+    const endedBy = String(body.ended_by || '').toLowerCase();
+    if (!actor || !songId || !LISTEN_ENDINGS.includes(endedBy)) {
+      return res.status(400).json({ error: 'user_id, song_id and ended_by (' + LISTEN_ENDINGS.join('|') + ') are required' });
+    }
+    const durationMs = Math.min(6 * 3600000, Math.max(0, Math.round(Number(body.duration_ms) || 0)));
+    let listenedMs = Math.min(6 * 3600000, Math.max(0, Math.round(Number(body.listened_ms) || 0)));
+    if (durationMs > 0) listenedMs = Math.min(listenedMs, Math.round(durationMs * 1.1));
+
+    let updated = false;
+    if (SUPABASE_URL && SUPABASE_SERVICE_KEY && playbackEventsTableAvailable) {
+      const u = encodeURIComponent(actor);
+      const where = body.play_id
+        ? `user_id=eq.${u}&play_id=eq.${encodeURIComponent(String(body.play_id).slice(0, 64))}&event_type=eq.play`
+        : `user_id=eq.${u}&song_id=eq.${encodeURIComponent(songId)}&event_type=eq.play&ended_by=is.null` +
+          `&created_at=gte.${encodeURIComponent(new Date(Date.now() - 60 * 60000).toISOString())}`;
+      try {
+        const rows = await supabaseGet(`playback_events?select=id&${where}&order=created_at.desc&limit=1`);
+        if (Array.isArray(rows) && rows[0] && rows[0].id) {
+          const patch = { listened_ms: listenedMs, ended_by: endedBy };
+          if (durationMs > 0) patch.duration_ms = durationMs;
+          const r = await supabaseReq('PATCH', `playback_events?id=eq.${encodeURIComponent(rows[0].id)}`, patch, { prefer: 'return=minimal' });
+          updated = !!r.ok;
+          if (!r.ok) console.log('[listen-end] patch failed:', r.status, String(r.text || '').slice(0, 160));
+        }
+      } catch (err) {
+        if (isMissingDbObject(err)) playbackEventsTableAvailable = false;
+        else if (/42703|PGRST204|column/i.test(String(err && err.message))) playbackEndedByAvailable = false;
+        else console.log('[listen-end] error:', String(err && err.message || err));
+      }
+    }
+
+    // keep this session's in-memory taste in step with the final outcome
+    const ratio = durationMs > 0 ? listenedMs / durationMs : null;
+    if (['skip', 'next', 'stop', 'abandon'].includes(endedBy) && ratio !== null && ratio < 0.3 && listenedMs >= feedback.TAP_MS) {
+      const state = getOrCreateSessionSignals(actor);
+      const snap = snapshotRowToSong(songId, isJioSaavnId(songId) ? 'jiosaavn' : 'library', body.song_snapshot, new Map());
+      const prev = state.skips.get(songId) || { song: snap, count: 0, at: 0 };
+      state.skips.set(songId, { song: snap || prev.song, count: prev.count + 1, at: Date.now() });
+      invalidateUserRecs(actor);
+    }
+    res.json({ ok: true, updated });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 app.post('/api/events/play', async (req, res) => {
   try {
     const body = req.body || {};
@@ -1923,8 +1982,9 @@ app.post('/api/events/play', async (req, res) => {
     const songId = body.song_id != null ? String(body.song_id).trim() : '';
     const eventType = String(body.event_type || body.event || 'play').toLowerCase();
     const songType = String(body.song_type || (isJioSaavnId(songId) ? 'jiosaavn' : 'library'));
-    const listenedMs = Math.max(0, Math.round(Number(body.listened_ms) || 0));
-    const durationMs = Math.max(0, Math.round(Number(body.duration_ms) || 0));
+    const durationMs = Math.min(6 * 3600000, Math.max(0, Math.round(Number(body.duration_ms) || 0)));
+    let listenedMs = Math.min(6 * 3600000, Math.max(0, Math.round(Number(body.listened_ms) || 0)));
+    if (durationMs > 0) listenedMs = Math.min(listenedMs, Math.round(durationMs * 1.1)); // seek/loop glitches
     const validEvents = ['play', 'complete', 'skip', 'dislike', 'queue', 'repeat', 'download'];
     if (!actor || !songId || !validEvents.includes(eventType)) {
       return res.status(400).json({ error: 'user_id, song_id, and valid event_type are required' });
@@ -1970,19 +2030,33 @@ app.post('/api/events/play', async (req, res) => {
           listened_ms: listenedMs,
           duration_ms: durationMs
         };
-        const fullRow = {
+        const ctxRow = {
           ...baseRow,
           session_id: body.session_id ? String(body.session_id).slice(0, 64) : null,
           source: body.source ? String(body.source).slice(0, 32) : null,
           position: Number.isFinite(Number(body.position)) ? Number(body.position) : null,
           query: body.query ? String(body.query).slice(0, 80) : null
         };
+        const endedBy = LISTEN_ENDINGS.includes(String(body.ended_by || '').toLowerCase())
+          ? String(body.ended_by).toLowerCase() : null;
+        const fullRow = {
+          ...ctxRow,
+          play_id: body.play_id ? String(body.play_id).slice(0, 64) : null,
+          ended_by: endedBy
+        };
+        // insert with every column; on "unknown column" fall back v4 -> v2 -> base
         supabasePost('playback_events', fullRow).catch((err) => {
           const msg = String(err && err.message || err);
           if (isMissingDbObject(err)) {
             playbackEventsTableAvailable = false;
-          } else if (/42703|column/i.test(msg)) {
-            supabasePost('playback_events', baseRow).catch(() => {});
+          } else if (/42703|PGRST204|column/i.test(msg)) {
+            supabasePost('playback_events', ctxRow).catch((err2) => {
+              if (/42703|PGRST204|column/i.test(String(err2 && err2.message))) {
+                supabasePost('playback_events', baseRow).catch(() => {});
+              } else {
+                console.log('[playback_events] insert error:', String(err2 && err2.message || err2));
+              }
+            });
           } else {
             console.log('[playback_events] insert error:', msg);
           }
