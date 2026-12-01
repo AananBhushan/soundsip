@@ -2222,6 +2222,157 @@ function isJioSaavnId(v) { return /^[A-Za-z0-9]{4,12}$/.test(String(v)) && !/^\d
 
 const TRENDING_QUERIES = ['hindi hits', 'english hits', 'pop', 'love songs', 'party', 'punjabi', 'tamil hits', 'retro'];
 
+// ---------- Song Pushes (Community Picks / Boost) ----------
+
+function isMissingPushesTable(r) {
+  if (!r) return false;
+  const txt = String(r.text || (r.body && r.body.message) || '');
+  return r.status === 404 || /song_pushes|PGRST205|42P01/i.test(txt);
+}
+
+async function getPushStatsForSong(songId, uid = null) {
+  const r = await supabaseReq(
+    'GET',
+    'song_pushes?select=user_id&song_id=eq.' + encodeURIComponent(songId)
+  );
+  if (!r.ok) {
+    if (isMissingPushesTable(r)) return { pushed: false, distinctPushers: 0, showCount: false, migrationRequired: true };
+    throw new Error((r.body && r.body.message) || r.text || 'Failed to read pushes');
+  }
+  const rows = Array.isArray(r.body) ? r.body : [];
+  const distinct = new Set(rows.map((x) => x.user_id).filter(Boolean));
+  const distinctPushers = distinct.size;
+  return {
+    pushed: !!(uid && distinct.has(uid)),
+    distinctPushers,
+    showCount: distinctPushers >= 3
+  };
+}
+
+async function getCommunityPushedSongs(excludeIds = new Set()) {
+  const r = await supabaseReq(
+    'GET',
+    'song_pushes?select=song_id,user_id,snapshot,created_at&order=created_at.desc&limit=200'
+  );
+  if (!r.ok || !Array.isArray(r.body)) return [];
+  const now = Date.now();
+  const bySong = new Map();
+  for (const row of r.body) {
+    const sid = String(row.song_id || '');
+    if (!sid || excludeIds.has(sid)) continue;
+    const snap = row.snapshot;
+    if (!snap || !snap.fileUrl) continue;
+    let entry = bySong.get(sid);
+    if (!entry) {
+      entry = { song: snap, users: new Set(), score: 0 };
+      bySong.set(sid, entry);
+    }
+    entry.users.add(row.user_id);
+    const ageHours = Math.max(0, (now - new Date(row.created_at).getTime()) / 3600000);
+    const decay = Math.exp(-ageHours / 72);
+    const playPenalty = 1 / Math.log10(10 + (Number(snap.playCount) || 0));
+    entry.score += decay * playPenalty;
+  }
+  const ranked = Array.from(bySong.values())
+    .sort((a, b) => b.score - a.score)
+    .map((e) => ({
+      ...e.song,
+      why: e.users.size >= 3 ? `${e.users.size} listeners boosted this` : 'Boosted by listeners'
+    }));
+  // Cold-start guard: only show Community Picks rail once >= 3 distinct pushed songs exist
+  return ranked.length >= 3 ? ranked : [];
+}
+
+app.get('/api/songs/:songId/push', async (req, res) => {
+  try {
+    if (!requireSupabase(res)) return;
+    const songId = String(req.params.songId || '').trim();
+    if (!songId) return res.status(400).json({ error: 'songId is required' });
+    const user = await getAuthedUser(req).catch(() => null);
+    const stats = await getPushStatsForSong(songId, user && user.id);
+    res.json({ ok: true, ...stats });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/songs/:songId/push', async (req, res) => {
+  try {
+    if (!requireSupabase(res)) return;
+    const user = await getAuthedUser(req);
+    if (!user) return res.status(401).json({ error: 'Not authenticated' });
+    const songId = String(req.params.songId || '').trim();
+    if (!songId) return res.status(400).json({ error: 'songId is required' });
+
+    const b = req.body || {};
+    const pct = Number(b.listened_pct ?? b.listenedPct ?? 0);
+    if (!Number.isFinite(pct) || pct < 0.5) {
+      return res.status(400).json({
+        error: 'Listen to at least 50% of the song before boosting it.'
+      });
+    }
+
+    // Daily push limit (5 pushes per 24h)
+    const sinceIso = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+    const dailyRes = await supabaseReq(
+      'GET',
+      'song_pushes?select=song_id&user_id=eq.' + encodeURIComponent(user.id) +
+        '&created_at=gte.' + encodeURIComponent(sinceIso)
+    );
+    if (dailyRes.ok && Array.isArray(dailyRes.body)) {
+      const alreadyPushed = dailyRes.body.some((x) => String(x.song_id) === songId);
+      if (!alreadyPushed && dailyRes.body.length >= 5) {
+        return res.status(429).json({ error: 'Daily boost limit reached (5 per day).' });
+      }
+    }
+
+    const up = await supabaseReq(
+      'POST',
+      'song_pushes?on_conflict=user_id,song_id',
+      {
+        user_id: user.id,
+        song_id: songId,
+        source: b.source ? String(b.source).slice(0, 40) : null,
+        listened_pct: Math.min(1, Math.max(0.5, pct)),
+        snapshot: b.snapshot || null
+      },
+      { prefer: 'resolution=merge-duplicates,return=representation' }
+    );
+    if (!up.ok) {
+      if (isMissingPushesTable(up)) {
+        return res.json({ ok: true, pushed: true, distinctPushers: 1, showCount: false, migrationRequired: true });
+      }
+      return res.status(up.status || 500).json({ error: (up.body && up.body.message) || up.text || 'Could not boost song' });
+    }
+    invalidateUserRecs(user.id);
+    const stats = await getPushStatsForSong(songId, user.id);
+    res.json({ ok: true, ...stats });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.delete('/api/songs/:songId/push', async (req, res) => {
+  try {
+    if (!requireSupabase(res)) return;
+    const user = await getAuthedUser(req);
+    if (!user) return res.status(401).json({ error: 'Not authenticated' });
+    const songId = String(req.params.songId || '').trim();
+    const del = await supabaseReq(
+      'DELETE',
+      'song_pushes?user_id=eq.' + encodeURIComponent(user.id) + '&song_id=eq.' + encodeURIComponent(songId)
+    );
+    if (!del.ok && !isMissingPushesTable(del)) {
+      return res.status(del.status || 500).json({ error: (del.body && del.body.message) || 'Could not remove boost' });
+    }
+    invalidateUserRecs(user.id);
+    const stats = await getPushStatsForSong(songId, user.id).catch(() => ({ pushed: false, distinctPushers: 0, showCount: false }));
+    res.json({ ok: true, ...stats });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 app.get('/api/jiosaavn/home', async (req, res) => {
   try {
     const uid = sanitizeUid(req.query.uid);
@@ -2454,6 +2605,19 @@ app.get('/api/jiosaavn/home', async (req, res) => {
           id: 'listeners',
           title: 'Listeners also played',
           items: listenerSongs.slice(0, 12).map(toClientHybridSong)
+        });
+      }
+    } catch (err) { /* optional rail */ }
+
+    // ---------- Community Picks (underrated tracks boosted by listeners) ----------
+    try {
+      const pushedSongs = await getCommunityPushedSongs(negIdSet);
+      if (pushedSongs.length >= 3) {
+        rails.push({
+          id: 'community_picks',
+          title: 'Community Picks',
+          reason: 'Underrated tracks boosted by listeners',
+          items: pushedSongs.slice(0, 12)
         });
       }
     } catch (err) { /* optional rail */ }
