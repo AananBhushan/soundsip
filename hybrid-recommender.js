@@ -425,8 +425,15 @@ function recommend(seeds, candidates, opts = {}) {
   const negSeeds = Array.isArray(opts.negativeSeeds) ? opts.negativeSeeds : [];
   for (const ns of negSeeds) seedIds.add(String(ns.id));
 
-  const pool = candidates.filter((s) => !seedIds.has(String(s.id)));
+  let pool = candidates.filter((s) => !seedIds.has(String(s.id)));
   if (!pool.length) return [];
+  // Songs the user already played recently are not recommendations. Hard-exclude them when
+  // enough fresh candidates remain; otherwise keep the old soft penalty (novelty score below).
+  if (opts.recentlyPlayedIds && opts.recentlyPlayedIds.length && opts.hardExcludeRecent !== false) {
+    const played = new Set(opts.recentlyPlayedIds.map(String));
+    const unplayed = pool.filter((s) => !played.has(String(s.id)));
+    if (unplayed.length >= Math.max(limit * 2, 12)) pool = unplayed;
+  }
 
   const seedKey = seeds.map((s) => String(s.id)).sort().join('|') + (opts.seedSalt || '');
   const rng = mulberry32(hashString(seedKey));

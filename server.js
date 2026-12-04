@@ -25,6 +25,8 @@ const collabRec = require('./collaborative-recommender');
 // Session sequence (Markov + Item2Vec + co-occurrence) & contextual bandit rail ranker.
 const { SessionModel, detectSkipBurst, rankHomeRails, hourBucketOf } = require('./session-recommender');
 const feedback = require('./feedback');
+const { ImpressionStore, composeRails } = require('./novelty');
+const playlistImport = require('./playlist-import');
 // Lexical, fuzzy, phonetic, and personalized search helpers.
 const {
   decodeEntities,
@@ -447,6 +449,7 @@ class TtlLruCache {
 }
 
 const recCache = new TtlLruCache(250);
+const impressionStore = new ImpressionStore(); // what each user has already been shown on Home
 const suggestCache = new TtlLruCache(80);
 const jioSearchCache = new TtlLruCache(120);
 const JIO_SEARCH_CACHE_TTL_MS = 3 * 60 * 1000;
@@ -631,7 +634,7 @@ async function hydrateUserSignals(uid, catalogInput = null) {
   try {
     const tasks = [
       supabaseGet(
-        `recently_played?select=song_id,song_type,song_snapshot,played_at&user_id=eq.${encodeURIComponent(uid)}&order=played_at.desc&limit=30`
+        `recently_played?select=song_id,song_type,song_snapshot,played_at&user_id=eq.${encodeURIComponent(uid)}&order=played_at.desc&limit=150`
       ).catch(() => []),
       supabaseGet(
         `favorites?select=song_id,song_type,song_snapshot&user_id=eq.${encodeURIComponent(uid)}&limit=100`
@@ -920,7 +923,7 @@ async function fetchPgvectorCandidates(seeds, negativeSeeds = [], excludeIds = [
     const rows = await supabaseRpc('match_jiosaavn_songs', {
       query_embedding: toVectorLiteral(centroid),
       match_count: matchCount,
-      exclude_ids: (excludeIds || []).slice(0, 80).map(String)
+      exclude_ids: (excludeIds || []).slice(0, 150).map(String)
     });
     if (!Array.isArray(rows)) return [];
     return rows.map((r) => {
@@ -2495,7 +2498,7 @@ app.get('/api/jiosaavn/home', async (req, res) => {
     if (allSeeds.length && candidatePool.length) {
       try {
         const recs = hybridRec.recommend(allSeeds, candidatePool, {
-          limit: 12,
+          limit: 30, // oversampled; composeRails trims to 12 after freshness/de-dup
           recentlyPlayedIds: recentPlayedIds,
           negativeSeeds,
           collabScores: alsCollabScores
@@ -2628,7 +2631,7 @@ app.get('/api/jiosaavn/home', async (req, res) => {
       const trending = finalTrendingSource
         .slice()
         .sort((a, b) => (Number(b.playCount) || 0) - (Number(a.playCount) || 0))
-        .slice(0, 16)
+        .slice(0, 48) // oversampled; composeRails trims to 16 after freshness/de-dup
         .map(toClientHybridSong);
       rails.push({ id: 'trending', title: 'Trending now', items: trending });
     }
@@ -2640,7 +2643,13 @@ app.get('/api/jiosaavn/home', async (req, res) => {
       hourBucket: hourBucketOf(Date.now()),
       userHours: (uid && sessionModel && sessionModel.userHours.get(uid)) || null
     });
-    const payload = { rails: rankedRails };
+    // One song per rail, songs already shown to this user move to the back, caps restored.
+    const composedRails = composeRails(rankedRails, impressionStore, uid, {
+      caps: { made: 12, trending: 16 },
+      staleAfter: Number(process.env.FEED_STALE_AFTER) || undefined,
+      windowMs: Number(process.env.FEED_STALE_WINDOW_HOURS) ? Number(process.env.FEED_STALE_WINDOW_HOURS) * 3600000 : undefined
+    });
+    const payload = { rails: composedRails.length ? composedRails : rankedRails };
     recCache.set(cacheKey, payload);
     res.set('x-recs-ms', String(Date.now() - started));
     res.json(payload);
@@ -3760,6 +3769,138 @@ app.delete('/api/playlists/:id/songs/:songId', async (req, res) => {
     res.json({ ok: true });
   } catch (err) {
     res.status(500).json({ error: err.message });
+  }
+});
+
+
+
+// ---------- Cross-Platform Playlist Import ----------
+
+async function resolveOrInsertLibrarySong(song) {
+  if (!song) return null;
+  if (/^\d+$/.test(String(song.id))) return Number(song.id);
+  const storageKey = `jiosaavn:${song.id}`;
+  const existing = await supabaseGet(
+    'songs?select=id&storage_path=eq.' + encodeURIComponent(storageKey) + '&limit=1'
+  ).catch(() => []);
+  if (Array.isArray(existing) && existing.length && existing[0].id != null) {
+    return existing[0].id;
+  }
+  const ins = await supabaseReq('POST', 'songs?select=id', {
+    title: song.title || 'Untitled',
+    artist: song.artist || 'Unknown',
+    album: song.album || null,
+    duration: Number(song.duration) || 0,
+    file_path: song.file || '',
+    cover_path: song.cover || '',
+    storage_path: storageKey
+  }, { prefer: 'return=representation' });
+  if (!ins.ok) return null;
+  const row = Array.isArray(ins.body) ? ins.body[0] : ins.body;
+  return row && row.id != null ? row.id : null;
+}
+
+app.post('/api/playlists/import/parse', async (req, res) => {
+  try {
+    const { url, content, formatHint } = req.body || {};
+    if (!String(url || '').trim() && !String(content || '').trim()) {
+      return res.status(400).json({ error: 'Provide a playlist URL or track list content.' });
+    }
+    const parsed = await playlistImport.parseImportSource({ url, content, formatHint });
+    if (!parsed.tracks.length) {
+      return res.status(400).json({ error: 'No tracks could be parsed from the provided source.' });
+    }
+    res.json({
+      playlistName: parsed.playlistName,
+      platform: parsed.platform,
+      total: parsed.tracks.length,
+      tracks: parsed.tracks.slice(0, 100)
+    });
+  } catch (err) {
+    res.status(400).json({ error: err.message || 'Could not parse playlist.' });
+  }
+});
+
+app.post('/api/playlists/import', async (req, res) => {
+  try {
+    if (!requireSupabase(res)) return;
+    const actor = await resolveActor(req, req.body || {});
+    if (!actor) return res.status(401).json({ error: 'You must be logged in to import playlists.' });
+
+    const { url, content, formatHint, playlistName, description, is_public, tracks: rawTracks } = req.body || {};
+    let parsedMeta = { playlistName: null, platform: 'file', tracks: [] };
+    if (Array.isArray(rawTracks) && rawTracks.length) {
+      parsedMeta.tracks = rawTracks;
+    } else {
+      if (!String(url || '').trim() && !String(content || '').trim()) {
+        return res.status(400).json({ error: 'Provide a playlist URL, track list content, or tracks.' });
+      }
+      parsedMeta = await playlistImport.parseImportSource({ url, content, formatHint });
+    }
+
+    const tracks = parsedMeta.tracks.slice(0, 100);
+    if (!tracks.length) {
+      return res.status(400).json({ error: 'No valid tracks found to import.' });
+    }
+
+    const finalName = String(playlistName || parsedMeta.playlistName || 'Imported Playlist').trim() || 'Imported Playlist';
+
+    const matchResults = await playlistImport.matchTracksWithConcurrency(tracks, async (track) => {
+      const hasArtist = track.artist && track.artist.toLowerCase() !== 'unknown artist';
+      const primaryQuery = hasArtist ? `${track.title} ${track.artist}` : track.title;
+      let raw = await jiosaavnSearchSongs(primaryQuery, 6).catch(() => []);
+      if ((!raw || !raw.length) && hasArtist) {
+        raw = await jiosaavnSearchSongs(track.title, 6).catch(() => []);
+      }
+      return (raw || []).map(jiosaavnToSong).filter((s) => s && s.file);
+    }, 4);
+
+    const newId = newPlaylistId();
+    const plRes = await supabaseReq('POST', 'playlists?select=*', {
+      id: newId,
+      name: finalName,
+      description: typeof description === 'string' && description.trim()
+        ? description.trim()
+        : `Imported from ${parsedMeta.platform === 'spotify' ? 'Spotify' : parsedMeta.platform === 'youtube_music' ? 'YouTube Music' : 'file'}`,
+      is_public: !!is_public,
+      user_id: actor
+    }, { prefer: 'return=representation' });
+    if (!plRes.ok) {
+      return res.status(plRes.status || 500).json({ error: (plRes.body && plRes.body.message) || 'Could not create playlist.' });
+    }
+    const playlist = Array.isArray(plRes.body) ? plRes.body[0] : plRes.body || { id: newId, name: finalName };
+
+    const seenIds = new Set();
+    let position = 0;
+    const unmatchedTracks = [];
+    for (const r of matchResults) {
+      if (!r.matchedTrack) {
+        unmatchedTracks.push({
+          title: r.sourceTrack.title,
+          artist: r.sourceTrack.artist,
+          reason: r.reason
+        });
+        continue;
+      }
+      const dbSongId = await resolveOrInsertLibrarySong(r.matchedTrack);
+      if (dbSongId == null || seenIds.has(String(dbSongId))) continue;
+      seenIds.add(String(dbSongId));
+      await supabaseReq('POST', 'playlist_songs', {
+        playlist_id: playlist.id,
+        song_id: dbSongId,
+        position: position++
+      }).catch(() => null);
+    }
+
+    res.json({
+      playlist,
+      total: tracks.length,
+      matchedCount: position,
+      unmatchedCount: unmatchedTracks.length,
+      unmatchedTracks
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message || 'Playlist import failed.' });
   }
 });
 
