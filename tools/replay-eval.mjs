@@ -242,10 +242,12 @@ function evaluate(dataset) {
 
     if (!seeds.length || !futureCompletions.size) continue;
 
-    // Score across real catalog via hybridRec (simulating retrieval + ranking)
+    // Score across real catalog via hybridRec (simulating Track 2 retrieval + canonical dedup + ranking)
+    const trainPlayedSongs = [...trainPlayedIds].map((id) => catalogById.get(id)).filter(Boolean);
     const recs = hybridRec.recommend(seeds.slice(0, 30), catalog, {
       limit: 30,
       recentlyPlayedIds: [...trainPlayedIds],
+      recentlyPlayedSongs: trainPlayedSongs,
       negativeSeeds,
       diversity: 0.7
     });

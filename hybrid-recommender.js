@@ -100,6 +100,50 @@ function normalizeStr(str) {
     .trim();
 }
 
+function canonicalKeyOf(song) {
+  if (!song) return '';
+  const explicit = song.canonicalKey || song.canonical_key;
+  if (explicit && String(explicit).trim()) return String(explicit).trim().toLowerCase();
+  const cleanTitle = normalizeStr(song.title || '')
+    .replace(/\((?:from|feat|ft|with|version|reprise|unplugged|lofi|remix)[^)]*\)/gi, '')
+    .replace(/\[[^\]]*\]/g, '')
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const cleanArtist = normalizeStr(song.artist || '')
+    .split(',')[0]
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleanTitle && cleanArtist ? `${cleanTitle}::${cleanArtist}` : cleanTitle;
+}
+
+function dedupeByCanonicalKey(songs, excludeCanonicalKeys = null) {
+  if (!Array.isArray(songs) || !songs.length) return [];
+  const byKey = new Map();
+  const seenIds = new Set();
+  for (const song of songs) {
+    if (!song || song.id == null) continue;
+    const sid = String(song.id);
+    if (seenIds.has(sid)) continue;
+    seenIds.add(sid);
+    const ck = canonicalKeyOf(song);
+    if (ck && excludeCanonicalKeys && excludeCanonicalKeys.has(ck)) continue;
+    const mapKey = ck || ('id:' + sid);
+    const prev = byKey.get(mapKey);
+    if (!prev) {
+      byKey.set(mapKey, song);
+    } else {
+      const prevCanon = prev.isCanonical !== false && prev.is_canonical !== false;
+      const curCanon = song.isCanonical !== false && song.is_canonical !== false;
+      const curScore = (curCanon ? 1e9 : 0) + (Number(song.playCount ?? song.play_count) || 0);
+      const prevScore = (prevCanon ? 1e9 : 0) + (Number(prev.playCount ?? prev.play_count) || 0);
+      if (curScore > prevScore) byKey.set(mapKey, song);
+    }
+  }
+  return [...byKey.values()];
+}
+
 function artistList(song) {
   return normalizeStr(song.artist || '')
     .split(/[,&]|feat\.?|ft\.?/i)
@@ -425,7 +469,22 @@ function recommend(seeds, candidates, opts = {}) {
   const negSeeds = Array.isArray(opts.negativeSeeds) ? opts.negativeSeeds : [];
   for (const ns of negSeeds) seedIds.add(String(ns.id));
 
-  let pool = candidates.filter((s) => !seedIds.has(String(s.id)));
+  const blockedCanon = new Set();
+  if (opts.dedupeCanonical !== false) {
+    for (const sd of seeds) { const ck = canonicalKeyOf(sd); if (ck) blockedCanon.add(ck); }
+    for (const ns of negSeeds) { const ck = canonicalKeyOf(ns); if (ck) blockedCanon.add(ck); }
+    if (opts.excludeCanonicalKeys) {
+      for (const ck of opts.excludeCanonicalKeys) if (ck) blockedCanon.add(String(ck).toLowerCase());
+    }
+    if (Array.isArray(opts.recentlyPlayedSongs)) {
+      for (const rs of opts.recentlyPlayedSongs) { const ck = canonicalKeyOf(rs); if (ck) blockedCanon.add(ck); }
+    }
+  }
+
+  let pool = candidates.filter((s) => s && !seedIds.has(String(s.id)) && s.isCanonical !== false && s.is_canonical !== false);
+  if (opts.dedupeCanonical !== false) {
+    pool = dedupeByCanonicalKey(pool, blockedCanon);
+  }
   if (!pool.length) return [];
   // Songs the user already played recently are not recommendations. Hard-exclude them when
   // enough fresh candidates remain; otherwise keep the old soft penalty (novelty score below).
@@ -799,16 +858,24 @@ function embedSong(song) {
 function averageSeedEmbedding(seeds, negativeSeeds = []) {
   if (!Array.isArray(seeds) || !seeds.length) return null;
   const centroid = new Float64Array(VECTOR_DIM);
+  let posWeightSum = 0;
   for (const s of seeds) {
-    const w = Number(s && s.weight) || 1;
+    const w = Number(s && s.weight) > 0 ? Number(s.weight) : 1;
     const v = embedSong(s);
+    posWeightSum += w;
     for (let i = 0; i < VECTOR_DIM; i++) centroid[i] += v[i] * w;
   }
+  if (posWeightSum <= 0) return null;
   if (Array.isArray(negativeSeeds) && negativeSeeds.length) {
-    const negScale = 0.35 / negativeSeeds.length;
+    let negWeightSum = 0;
     for (const ns of negativeSeeds) {
+      negWeightSum += Number(ns && ns.weight) ? Math.min(2.5, Math.abs(Number(ns.weight))) : 1;
+    }
+    const scale = (0.4 * posWeightSum) / Math.max(1, negWeightSum);
+    for (const ns of negativeSeeds) {
+      const nw = Number(ns && ns.weight) ? Math.min(2.5, Math.abs(Number(ns.weight))) : 1;
       const v = embedSong(ns);
-      for (let i = 0; i < VECTOR_DIM; i++) centroid[i] -= v[i] * negScale;
+      for (let i = 0; i < VECTOR_DIM; i++) centroid[i] -= v[i] * nw * scale;
     }
   }
   let norm = 0;
@@ -822,11 +889,65 @@ function averageSeedEmbedding(seeds, negativeSeeds = []) {
   return out;
 }
 
+/**
+ * Groups a user's positive seeds into 1..3 taste clusters (splitting across languages
+ * or audio/vibe clusters when the user listens across diverse styles) and builds one
+ * decayed Rocchio centroid per cluster.
+ */
+function buildTasteClusters(seeds, negativeSeeds = [], maxClusters = 3) {
+  if (!Array.isArray(seeds) || !seeds.length) return [];
+  const byLang = new Map();
+  let totalW = 0;
+  for (const s of seeds) {
+    const w = Number(s && s.weight) > 0 ? Number(s.weight) : 1;
+    totalW += w;
+    const lang = normalizeStr(s && s.language ? s.language : '') || 'mixed';
+    if (!byLang.has(lang)) byLang.set(lang, { label: lang, language: lang === 'mixed' ? '' : lang, weight: 0, seeds: [] });
+    const g = byLang.get(lang);
+    g.weight += w;
+    g.seeds.push(s);
+  }
+  const langClusters = [...byLang.values()]
+    .filter((g) => g.seeds.length >= 2 || g.weight >= totalW * 0.12)
+    .sort((a, b) => b.weight - a.weight);
+
+  let groups = langClusters;
+  if (groups.length <= 1 && seeds.length >= 6) {
+    const allLangs = [...new Set(seeds.map((s) => normalizeStr(s.language || '')).filter(Boolean))].slice(0, 5);
+    const rng = mulberry32(hashString('tc:' + seeds.map((s) => String(s.id)).sort().join('|')));
+    const { assignments } = kmeansDetailed(seeds, 2, allLangs, rng);
+    const sub = new Map();
+    seeds.forEach((sd, i) => {
+      const cid = assignments[i];
+      const w = Number(sd && sd.weight) > 0 ? Number(sd.weight) : 1;
+      if (!sub.has(cid)) sub.set(cid, { label: 'cluster-' + (cid + 1), language: normalizeStr(sd.language || ''), weight: 0, seeds: [] });
+      const g = sub.get(cid);
+      g.weight += w;
+      g.seeds.push(sd);
+    });
+    const split = [...sub.values()].sort((a, b) => b.weight - a.weight);
+    if (split.length >= 2) groups = split;
+  }
+  if (!groups.length) {
+    groups = [{ label: 'all', language: '', weight: totalW, seeds }];
+  }
+  return groups
+    .slice(0, Math.max(1, maxClusters))
+    .map((g) => ({
+      ...g,
+      centroid: averageSeedEmbedding(g.seeds, negativeSeeds)
+    }))
+    .filter((g) => g.centroid);
+}
+
 module.exports = {
   recommend,
   buildMixes,
   embedSong,
   averageSeedEmbedding,
+  buildTasteClusters,
+  canonicalKeyOf,
+  dedupeByCanonicalKey,
   extractTokens,
   extractWeightedTerms,
   computeIDF,

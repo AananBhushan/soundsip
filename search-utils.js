@@ -450,9 +450,11 @@ function rankSearchSongs(songs, query, tasteProfile = null, limit = 30, ctrMap =
 
   for (let i = 0; i < (songs || []).length; i++) {
     const song = songs[i];
-    if (!song || !song.file) continue;
+    if (!song || !song.file || song.isCanonical === false || song.is_canonical === false) continue;
 
-    const dedupKey = normalizeText(song.title) + '::' + normalizeText((artistList(song)[0]) || '');
+    const cleanSearchTitle = normalizeText(String(song.title || '').replace(/\((?:from|feat|ft|with|version|reprise|unplugged|lofi|remix)[^)]*\)/gi, '').replace(/\[[^\]]*\]/g, ''));
+    const explicitCanon = song.canonicalKey || song.canonical_key;
+    const dedupKey = explicitCanon ? String(explicitCanon).toLowerCase() : (cleanSearchTitle + '::' + normalizeText((artistList(song)[0]) || ''));
     const idKey = 'id:' + String(song.id);
     if (seenKeys.has(dedupKey) || seenKeys.has(idKey)) continue;
     seenKeys.add(idKey);

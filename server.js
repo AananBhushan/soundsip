@@ -640,10 +640,12 @@ async function hydrateUserSignals(uid, catalogInput = null) {
     allSeeds: [],
     negativeSeeds: [],
     recentPlayedIds: [],
+    recentlyPlayedSongs: [],
     favSet: new Set(),
     userItemWeights: new Map(),
     negativeIds: new Set(),
     negativeArtists: new Set(),
+    immediateSkippedArtists: new Set(),
     hasSkipBurst: false
   };
   if (!uid || !SUPABASE_URL || !SUPABASE_SERVICE_KEY) return result;
@@ -655,6 +657,7 @@ async function hydrateUserSignals(uid, catalogInput = null) {
       if (info && info.song) result.negativeSeeds.push(info.song);
     }
     for (const [ak, cnt] of session.skippedArtists) {
+      if (cnt >= 1) result.immediateSkippedArtists.add(ak);
       if (cnt >= 2) result.negativeArtists.add(ak);
     }
   }
@@ -769,17 +772,23 @@ async function hydrateUserSignals(uid, catalogInput = null) {
     }
   }
 
+  for (const rId of result.recentPlayedIds) {
+    const rSong = snapshotMap.get(rId);
+    if (rSong) result.recentlyPlayedSongs.push(rSong);
+  }
   for (const id of orderedIds) {
     if (result.negativeIds.has(id) && !result.favSet.has(id)) continue;
     const base = snapshotMap.get(id);
     if (!base) continue;
     const rIdx = recentOrder.has(id) ? recentOrder.get(id) : 10;
     const isFav = result.favSet.has(id);
+    const pbWeight = result.userItemWeights.get(id) || 0;
     const sessionPlay = session && session.plays.get(id);
     const repeatBoost = sessionPlay ? Math.min(0.6, 0.2 * sessionPlay.count + (sessionPlay.completed ? 0.3 : 0)) : 0;
     const baseDecay = Math.pow(0.88, rIdx);
-    // Long-term favorites keep a healthy weight floor even if outside the latest plays.
-    const rawWeight = (isFav ? Math.max(baseDecay * 1.5, 0.72) : baseDecay) + repeatBoost;
+    // Combine recency decay with decayed complete/repeat playback weight + favorites.
+    const eventLift = Math.min(2.0, pbWeight * 0.45);
+    const rawWeight = (isFav ? Math.max(baseDecay * 1.5, 0.78) : baseDecay) + eventLift + repeatBoost;
     result.allSeeds.push(Object.assign({}, base, { isFavorite: isFav, weight: rawWeight }));
   }
 
@@ -921,6 +930,9 @@ async function flushJioCatalogUpserts() {
       title: String(s.title || 'Untitled'),
       artist: s.artist || null,
       album: s.album || null,
+      artist_ids: Array.isArray(s.artistIds) && s.artistIds.length ? s.artistIds : null,
+      album_id: s.albumId || null,
+      canonical_key: hybridRec.canonicalKeyOf(s) || null,
       language: s.language || null,
       genre: s.genre || null,
       year: parseInt(s.year, 10) || null,
@@ -949,29 +961,137 @@ async function flushJioCatalogUpserts() {
   }
 }
 
-async function fetchPgvectorCandidates(seeds, negativeSeeds = [], excludeIds = [], matchCount = 80) {
+function parseCatalogPayloads(rows) {
+  if (!Array.isArray(rows)) return [];
+  return rows.map((r) => {
+    if (!r) return null;
+    let p = r.payload || r;
+    if (typeof p === 'string') {
+      try { p = JSON.parse(p); } catch (_) { return null; }
+    }
+    if (!p || !p.id || !(p.file || p.file_url)) return null;
+    return Object.assign({}, p, {
+      file: p.file || p.file_url,
+      canonicalKey: r.canonical_key || p.canonicalKey || p.canonical_key || null,
+      isCanonical: r.is_canonical !== false && p.isCanonical !== false
+    });
+  }).filter(Boolean);
+}
+
+async function fetchPgvectorCandidates(seeds, negativeSeeds = [], excludeIds = [], matchCount = 120) {
   if (!pgvectorCacheAvailable || !SUPABASE_URL || !SUPABASE_SERVICE_KEY) return [];
   if (!Array.isArray(seeds) || !seeds.length) return [];
-  const centroid = hybridRec.averageSeedEmbedding(seeds, negativeSeeds);
-  if (!centroid) return [];
+  const clusters = hybridRec.buildTasteClusters(seeds, negativeSeeds, 3);
+  if (!clusters.length) return [];
+  const perCluster = Math.max(25, Math.ceil(matchCount / clusters.length));
+  const exIds = (excludeIds || []).slice(0, 150).map(String);
   try {
-    const rows = await supabaseRpc('match_jiosaavn_songs', {
-      query_embedding: toVectorLiteral(centroid),
-      match_count: matchCount,
-      exclude_ids: (excludeIds || []).slice(0, 150).map(String)
-    });
-    if (!Array.isArray(rows)) return [];
-    return rows.map((r) => {
-      if (!r || !r.payload) return null;
-      if (typeof r.payload === 'string') {
-        try { return JSON.parse(r.payload); } catch (_) { return null; }
-      }
-      return r.payload;
-    }).filter((s) => s && s.id && s.file);
+    const batches = await Promise.all(
+      clusters.map((cl) =>
+        supabaseRpc('match_jiosaavn_songs', {
+          query_embedding: toVectorLiteral(cl.centroid),
+          match_count: perCluster,
+          exclude_ids: exIds
+        }).catch((err) => {
+          if (isMissingDbObject(err)) pgvectorCacheAvailable = false;
+          return [];
+        })
+      )
+    );
+    return hybridRec.dedupeByCanonicalKey(batches.flatMap(parseCatalogPayloads));
   } catch (err) {
-    if (isMissingDbObject(err)) {
-      pgvectorCacheAvailable = false;
+    if (isMissingDbObject(err)) pgvectorCacheAvailable = false;
+    return [];
+  }
+}
+
+async function fetchArtistAlbumCandidates(seeds, excludeIds = [], limit = 40) {
+  if (!pgvectorCacheAvailable || !SUPABASE_URL || !SUPABASE_SERVICE_KEY || !seeds.length) return [];
+  try {
+    const seedIds = [...new Set(seeds.slice(0, 8).map((s) => String(s.id)))];
+    const artistIds = new Set();
+    const albumIds = new Set();
+    for (const s of seeds.slice(0, 8)) {
+      if (Array.isArray(s.artistIds)) s.artistIds.forEach((id) => artistIds.add(String(id)));
+      if (s.albumId) albumIds.add(String(s.albumId));
     }
+    if (!artistIds.size && seedIds.length) {
+      const qIds = seedIds.map((x) => `"${x.replace(/"/g, '')}"`).join(',');
+      const meta = await supabaseGet(
+        `jiosaavn_catalog_cache?select=artist_ids,album_id&song_id=in.(${encodeURIComponent(qIds)})`
+      ).catch(() => []);
+      for (const r of (Array.isArray(meta) ? meta : [])) {
+        if (Array.isArray(r.artist_ids)) r.artist_ids.forEach((id) => artistIds.add(String(id)));
+        if (r.album_id) albumIds.add(String(r.album_id));
+      }
+    }
+    const exSet = new Set((excludeIds || []).map(String));
+    const reqs = [];
+    const aList = [...artistIds].filter(Boolean).slice(0, 8);
+    if (aList.length) {
+      reqs.push(supabaseGet(
+        `jiosaavn_catalog_cache?select=song_id,canonical_key,payload&artist_ids=ov.{${aList.map((x) => encodeURIComponent(x)).join(',')}}&file_url=not.is.null&order=play_count.desc.nullslast&limit=${limit}`
+      ).catch(() => []));
+    }
+    const albList = [...albumIds].filter(Boolean).slice(0, 4);
+    if (albList.length) {
+      const aq = albList.map((x) => `"${x.replace(/"/g, '')}"`).join(',');
+      reqs.push(supabaseGet(
+        `jiosaavn_catalog_cache?select=song_id,canonical_key,payload&album_id=in.(${encodeURIComponent(aq)})&file_url=not.is.null&order=play_count.desc.nullslast&limit=20`
+      ).catch(() => []));
+    }
+    if (!reqs.length) return [];
+    const res = await Promise.all(reqs);
+    return hybridRec.dedupeByCanonicalKey(res.flatMap(parseCatalogPayloads))
+      .filter((s) => !exSet.has(String(s.id)));
+  } catch (_) {
+    return [];
+  }
+}
+
+async function fetchLanguageTrendingCandidates(seeds, excludeIds = [], limit = 45) {
+  if (!pgvectorCacheAvailable || !SUPABASE_URL || !SUPABASE_SERVICE_KEY || !seeds.length) return [];
+  try {
+    const langW = new Map();
+    for (const s of seeds) {
+      const l = String(s.language || '').trim().toLowerCase();
+      if (l) langW.set(l, (langW.get(l) || 0) + (Number(s.weight) || 1));
+    }
+    const topLangs = [...langW.entries()].sort((a, b) => b[1] - a[1]).slice(0, 3).map((x) => x[0]);
+    if (!topLangs.length) return [];
+    const lq = topLangs.map((l) => `"${l.replace(/"/g, '')}"`).join(',');
+    const rows = await supabaseGet(
+      `jiosaavn_catalog_cache?select=song_id,canonical_key,payload&language=in.(${encodeURIComponent(lq)})&file_url=not.is.null&order=play_count.desc.nullslast&limit=${limit}`
+    ).catch(() => []);
+    const exSet = new Set((excludeIds || []).map(String));
+    return hybridRec.dedupeByCanonicalKey(parseCatalogPayloads(rows))
+      .filter((s) => !exSet.has(String(s.id)));
+  } catch (_) {
+    return [];
+  }
+}
+
+async function fetchSessionCooccurrenceCandidates(seeds, sessionModel, excludeIds = [], limit = 25) {
+  if (!sessionModel || !SUPABASE_URL || !SUPABASE_SERVICE_KEY || !seeds.length) return [];
+  try {
+    const scores = sessionModel.scoreForSeeds(seeds.slice(0, 6).map((s) => String(s.id)), excludeIds);
+    if (!scores || !scores.size) return [];
+    const topIds = [...scores.entries()].sort((a, b) => b[1] - a[1]).slice(0, limit).map((x) => x[0]);
+    const out = [];
+    const missing = [];
+    for (const id of topIds) {
+      const c = jioSongCache.get(id);
+      if (c && c.file) out.push(c); else missing.push(id);
+    }
+    if (missing.length) {
+      const qIds = missing.map((x) => `"${x.replace(/"/g, '')}"`).join(',');
+      const rows = await supabaseGet(
+        `jiosaavn_catalog_cache?select=song_id,canonical_key,payload&song_id=in.(${encodeURIComponent(qIds)})`
+      ).catch(() => []);
+      out.push(...parseCatalogPayloads(rows));
+    }
+    return hybridRec.dedupeByCanonicalKey(out);
+  } catch (_) {
     return [];
   }
 }
@@ -2293,7 +2413,9 @@ function jiosaavnToSong(s) {
     title: (s.name || 'Untitled').replace(/&quot;/g, '"').replace(/&amp;/g, '&'),
     artist: primary.map((a) => a.name).filter(Boolean).join(', '),
     artistList: primary.map((a) => a.name).filter(Boolean),
+    artistIds: primary.map((a) => a && a.id ? String(a.id) : '').filter(Boolean),
     album: (s.album && s.album.name) || (s.more_info && s.more_info.album) || '',
+    albumId: (s.album && s.album.id) ? String(s.album.id) : '',
     duration: Number(s.duration) || Number((s.more_info && s.more_info.duration)) || 0,
     file,
     cover,
@@ -2583,18 +2705,25 @@ app.get('/api/jiosaavn/home', async (req, res) => {
       .slice(0, 4)
       .map((s) => String(s.id));
 
-    const [searchBatches, suggestionBatches, model, sessionModel, vectorCandidates, audioCandidates] = await Promise.all([
+    const [searchBatches, suggestionBatches, model, sessionModel, vectorCandidates, artistAlbumCandidates, langTrendingCandidates, pushedSongs] = await Promise.all([
       parallelLimit(queriesToFetch, 4, (q) => jiosaavnSearchSongs(q, 14)),
       parallelLimit(suggestionSeedIds, 3, (sid) => jiosaavnSongSuggestions(sid, 10)),
       getCollabModel().catch(() => null),
       getSessionModel().catch(() => null),
       allSeeds.length
-        ? fetchPgvectorCandidates(allSeeds, negativeSeeds, recentPlayedIds, 80)
+        ? fetchPgvectorCandidates(allSeeds, negativeSeeds, recentPlayedIds, 120)
         : Promise.resolve([]),
       allSeeds.length
-        ? fetchAudioCandidates(allSeeds, recentPlayedIds, 60)
-        : Promise.resolve([])
+        ? fetchArtistAlbumCandidates(allSeeds, recentPlayedIds, 45)
+        : Promise.resolve([]),
+      allSeeds.length
+        ? fetchLanguageTrendingCandidates(allSeeds, recentPlayedIds, 45)
+        : Promise.resolve([]),
+      getCommunityPushedSongs(new Set()).catch(() => [])
     ]);
+    const cooccurCandidates = (allSeeds.length && sessionModel)
+      ? await fetchSessionCooccurrenceCandidates(allSeeds, sessionModel, recentPlayedIds, 30)
+      : [];
 
     const seen = new Set();
     const candidatePool = [];
@@ -2617,7 +2746,7 @@ app.get('/api/jiosaavn/home', async (req, res) => {
         candidatePool.push(s);
       }
     };
-    for (const candList of [vectorCandidates, audioCandidates]) {
+    for (const candList of [vectorCandidates, artistAlbumCandidates, cooccurCandidates, langTrendingCandidates, pushedSongs]) {
       if (!Array.isArray(candList)) continue;
       for (const s of candList) {
         const sid = String(s.id);
@@ -2665,6 +2794,7 @@ app.get('/api/jiosaavn/home', async (req, res) => {
         const recs = hybridRec.recommend(allSeeds, candidatePool, {
           limit: 30, // oversampled; composeRails trims to 12 after freshness/de-dup
           recentlyPlayedIds: recentPlayedIds,
+          recentlyPlayedSongs: signals && signals.recentlyPlayedSongs,
           negativeSeeds,
           collabScores: alsCollabScores
         });
@@ -2694,6 +2824,7 @@ app.get('/api/jiosaavn/home', async (req, res) => {
           maxMixes: 2,
           songsPerMix: 12,
           recentlyPlayedIds: recentPlayedIds,
+          recentlyPlayedSongs: signals && signals.recentlyPlayedSongs,
           negativeSeeds,
           collabScores: alsCollabScores
         });
@@ -2719,6 +2850,7 @@ app.get('/api/jiosaavn/home', async (req, res) => {
         const anchorRecs = hybridRec.recommend([anchor], candidatePool, {
           limit: 10,
           recentlyPlayedIds: recentPlayedIds,
+          recentlyPlayedSongs: signals && signals.recentlyPlayedSongs,
           negativeSeeds,
           collabScores: alsCollabScores,
           diversity: 0.72
@@ -2835,102 +2967,158 @@ app.get('/api/jiosaavn/radio', async (req, res) => {
     const uid = sanitizeUid(req.query.uid);
     const limit = Math.min(Number(req.query.limit) || 20, 35);
     const excludeParam = String(req.query.exclude || '')
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean);
+      .split(',').map((s) => s.trim()).filter(Boolean);
+    const recentIdsParam = String(req.query.recentIds || '')
+      .split(',').map((s) => s.trim()).filter((x) => x && x !== songId).slice(0, 4);
+    const skippedIdsParam = String(req.query.skippedIds || '')
+      .split(',').map((s) => s.trim()).filter(Boolean).slice(0, 12);
 
-    const [signals, model, sessionModel, rawSug, seedFetched] = await Promise.all([
+    const seedLookupIds = [...new Set([songId, ...recentIdsParam, ...skippedIdsParam].filter(isJioSaavnId))];
+    const [signals, model, sessionModel, rawSug, seedsFetched] = await Promise.all([
       uid ? hydrateUserSignals(uid).catch(() => null) : Promise.resolve(null),
       getCollabModel().catch(() => null),
       getSessionModel().catch(() => null),
       isJioSaavnId(songId) ? jiosaavnSongSuggestions(songId, 20).catch(() => []) : Promise.resolve([]),
-      isJioSaavnId(songId) ? fetchJioSongsByIds([songId]).catch(() => []) : Promise.resolve([])
+      seedLookupIds.length ? fetchJioSongsByIds(seedLookupIds).catch(() => []) : Promise.resolve([])
     ]);
 
-    let seedSong = seedFetched[0] || jioSongCache.get(songId) || null;
-    if (!seedSong) {
-      const catalog = await loadCatalog().catch(() => []);
-      const row = (catalog || []).find((s) => String(s.id) === songId);
-      if (row) seedSong = toClientHybridSong(row);
+    const catalog = await loadCatalog().catch(() => []);
+    const fetchedById = new Map(seedsFetched.map((s) => [String(s.id), s]));
+    const catalogById = new Map((catalog || []).map((s) => [String(s.id), toClientHybridSong(s)]));
+    const resolveSong = (id) => fetchedById.get(id) || jioSongCache.get(id) || catalogById.get(id) || null;
+
+    const seedSong = resolveSong(songId);
+    const contextSeeds = [];
+    if (seedSong) contextSeeds.push(Object.assign({}, seedSong, { weight: 1.4 }));
+    recentIdsParam.forEach((rid, idx) => {
+      const rs = resolveSong(rid);
+      if (rs) contextSeeds.push(Object.assign({}, rs, { weight: Math.max(0.35, 1.0 - idx * 0.2) }));
+    });
+    if (contextSeeds.length < 3 && signals && Array.isArray(signals.allSeeds)) {
+      for (const sd of signals.allSeeds) {
+        if (contextSeeds.length >= 5) break;
+        if (!contextSeeds.some((x) => String(x.id) === String(sd.id))) {
+          contextSeeds.push(Object.assign({}, sd, { weight: Math.min(0.65, sd.weight || 0.5) }));
+        }
+      }
     }
 
-    const negIds = new Set([...excludeParam, songId]);
+    const immediateSkippedSongs = [...((signals && signals.negativeSeeds) || [])];
+    const immediateSkippedArtists = new Set((signals && signals.immediateSkippedArtists) || []);
+    for (const skId of skippedIdsParam) {
+      const skSong = resolveSong(skId);
+      if (skSong) {
+        if (!immediateSkippedSongs.some((x) => String(x.id) === skId)) immediateSkippedSongs.push(skSong);
+        const prim = hybridRec.canonicalKeyOf({ title: 'x', artist: skSong.artist }).split('::')[1];
+        if (prim) immediateSkippedArtists.add(prim);
+      }
+    }
+
+    const negIds = new Set([...excludeParam, ...skippedIdsParam, songId]);
     if (signals && signals.negativeIds) {
       for (const nid of signals.negativeIds) negIds.add(nid);
     }
 
     const radioQueries = [];
-    if (seedSong) {
-      const primaryArt = String(seedSong.artist || '').split(',')[0].trim();
+    for (const cs of contextSeeds.slice(0, 3)) {
+      const primaryArt = String(cs.artist || '').split(',')[0].trim();
       if (primaryArt) radioQueries.push(primaryArt);
-      if (seedSong.language) radioQueries.push(seedSong.language + ' hits');
+      if (cs.language) radioQueries.push(cs.language + ' hits');
     }
     if (!radioQueries.length) radioQueries.push('hindi hits', 'english hits');
 
-    const [queryBatches, vectorCandidates, audioCandidates] = await Promise.all([
-      parallelLimit([...new Set(radioQueries)].slice(0, 2), 2, (q) => jiosaavnSearchSongs(q, 14)),
-      seedSong ? fetchPgvectorCandidates([seedSong], (signals && signals.negativeSeeds) || [], [...negIds], 40) : Promise.resolve([]),
-      seedSong ? fetchAudioCandidates([seedSong], [...negIds], 30) : Promise.resolve([])
+    const [queryBatches, vectorCandidates, artistAlbumCandidates, langTrending, cooccurCandidates, pushedSongs] = await Promise.all([
+      parallelLimit([...new Set(radioQueries)].slice(0, 3), 3, (q) => jiosaavnSearchSongs(q, 14)),
+      contextSeeds.length ? fetchPgvectorCandidates(contextSeeds, immediateSkippedSongs, [...negIds], 60) : Promise.resolve([]),
+      contextSeeds.length ? fetchArtistAlbumCandidates(contextSeeds, [...negIds], 30) : Promise.resolve([]),
+      contextSeeds.length ? fetchLanguageTrendingCandidates(contextSeeds, [...negIds], 30) : Promise.resolve([]),
+      (contextSeeds.length && sessionModel) ? fetchSessionCooccurrenceCandidates(contextSeeds, sessionModel, [...negIds], 25) : Promise.resolve([]),
+      getCommunityPushedSongs(negIds).catch(() => [])
     ]);
 
     const seen = new Set();
     const pool = [];
+    const addSongToPool = (s) => {
+      if (!s || !s.file) return;
+      const id = String(s.id);
+      if (negIds.has(id) || seen.has(id)) return;
+      seen.add(id);
+      pool.push(s);
+    };
     const addRaw = (raw) => {
       const s = jiosaavnToSong(raw);
-      const id = String(s.id);
-      if (!s.file || negIds.has(id) || seen.has(id)) return;
-      seen.add(id);
-      jioSongCache.set(id, s, JIO_SONG_CACHE_TTL_MS);
+      if (!s.file) return;
+      jioSongCache.set(String(s.id), s, JIO_SONG_CACHE_TTL_MS);
       queueJioCatalogUpsert(s);
-      pool.push(s);
+      addSongToPool(s);
     };
     if (Array.isArray(rawSug)) rawSug.forEach(addRaw);
     queryBatches.forEach((b) => { if (Array.isArray(b)) b.forEach(addRaw); });
-    for (const candList of [vectorCandidates, audioCandidates]) {
-      if (!Array.isArray(candList)) continue;
-      for (const s of candList) {
-        const id = String(s.id);
-        if (s.file && !negIds.has(id) && !seen.has(id)) {
-          seen.add(id);
-          pool.push(s);
-        }
-      }
+    for (const candList of [vectorCandidates, artistAlbumCandidates, cooccurCandidates, langTrending, pushedSongs]) {
+      if (Array.isArray(candList)) candList.forEach(addSongToPool);
     }
+
+    // Immediate skip reaction: push songs by just-skipped artists out of Up Next unless pool would starve
+    const filteredPool = immediateSkippedArtists.size
+      ? pool.filter((s) => {
+          const prim = normalizeText(String(s.artist || '').split(',')[0]);
+          return !prim || !immediateSkippedArtists.has(prim);
+        })
+      : pool;
+    const effectivePool = filteredPool.length >= Math.max(limit, 10) ? filteredPool : pool;
 
     let collabScores = null;
     if (model) {
       const itemLike = model.itemRecs(songId, 25, [...negIds]);
-      if (itemLike.length) {
-        collabScores = new Map(itemLike.map((r) => [r.id, r.score]));
-      }
+      if (itemLike.length) collabScores = new Map(itemLike.map((r) => [r.id, r.score]));
     }
     if (sessionModel) {
-      const nextSess = sessionModel.nextFromSeed(songId, [...negIds], 20);
-      if (nextSess.length) {
+      const sessScores = sessionModel.scoreForSeeds(contextSeeds.map((s) => String(s.id)), [...negIds]);
+      if (sessScores.size) {
         if (!collabScores) collabScores = new Map();
-        for (const r of nextSess) {
-          const prev = collabScores.get(r.id);
-          collabScores.set(r.id, prev != null ? (0.55 * prev + 0.45 * r.score) : r.score);
+        for (const [id, sScore] of sessScores) {
+          const prev = collabScores.get(id);
+          collabScores.set(id, prev != null ? (0.55 * prev + 0.45 * sScore) : sScore);
         }
       }
     }
 
     let items;
-    if (seedSong && pool.length) {
-      const ranked = hybridRec.recommend([seedSong], pool, {
-        limit,
-        recentlyPlayedIds: excludeParam,
-        negativeSeeds: (signals && signals.negativeSeeds) || [],
+    if (contextSeeds.length && effectivePool.length) {
+      const rankedAll = hybridRec.recommend(contextSeeds, effectivePool, {
+        limit: limit + 8,
+        recentlyPlayedIds: [...excludeParam, ...recentIdsParam],
+        recentlyPlayedSongs: signals && signals.recentlyPlayedSongs,
+        negativeSeeds: immediateSkippedSongs,
         collabScores,
         diversity: 0.74
       });
-      items = ranked.map((r) => ({
+      // Inject ~15% song-level exploration (2-3 fresh discovery tracks outside main top cluster)
+      const exploreTarget = Math.min(3, Math.max(1, Math.round(limit * 0.15)));
+      const core = rankedAll.slice(0, Math.max(0, limit - exploreTarget));
+      const coreIds = new Set(core.map((r) => String(r.song.id)));
+      const coreArtists = new Set(core.map((r) => normalizeText(String(r.song.artist || '').split(',')[0])));
+      const explorePicks = effectivePool
+        .filter((s) => !coreIds.has(String(s.id)) && !negIds.has(String(s.id)))
+        .filter((s) => {
+          const prim = normalizeText(String(s.artist || '').split(',')[0]);
+          return !prim || !coreArtists.has(prim);
+        })
+        .slice(0, exploreTarget)
+        .map((s) => ({ song: s, score: 0.62, why: 'Discovery pick' }));
+
+      const merged = [...core];
+      explorePicks.forEach((ep, i) => {
+        const insertAt = Math.min(merged.length, 3 + i * 5);
+        merged.splice(insertAt, 0, ep);
+      });
+      items = merged.slice(0, limit).map((r) => ({
         ...toClientHybridSong(r.song),
         match: Math.min(100, Math.round(r.score * 100)),
         why: r.why
       }));
     } else {
-      items = pool.slice(0, limit).map(toClientHybridSong);
+      items = effectivePool.slice(0, limit).map(toClientHybridSong);
     }
 
     res.json({
