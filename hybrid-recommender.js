@@ -318,6 +318,91 @@ function cosine(a, b) {
   return vecDot(a, b) / (vecNorm(a) * vecNorm(b));
 }
 
+function vecArrayDot(a, b) {
+  if (!a || !b || a.length !== b.length || !a.length) return 0;
+  let dot = 0;
+  let na = 0;
+  let nb = 0;
+  for (let i = 0; i < a.length; i++) {
+    const av = a[i];
+    const bv = b[i];
+    dot += av * bv;
+    na += av * av;
+    nb += bv * bv;
+  }
+  const denom = Math.sqrt(na) * Math.sqrt(nb);
+  return denom > 1e-8 ? dot / denom : 0;
+}
+
+function getAudioVector(rawAudio, songId) {
+  if (!rawAudio || songId == null) return null;
+  const key = String(songId);
+  const v = rawAudio instanceof Map ? rawAudio.get(key) : rawAudio[key];
+  return (Array.isArray(v) || ArrayBuffer.isView(v)) && v.length ? v : null;
+}
+
+function audioVecFingerprint(vec) {
+  if (!vec || !vec.length) return '';
+  const n = Math.min(16, vec.length);
+  const parts = new Array(n);
+  for (let i = 0; i < n; i++) parts[i] = Number(vec[i]).toFixed(4);
+  return parts.join(',');
+}
+
+function buildAudioCentroid(seeds, rawAudio, negativeSeeds = [], useDecay = true) {
+  if (!rawAudio || !Array.isArray(seeds) || !seeds.length) return null;
+  let audioDim = 0;
+  let accum = null;
+  let posUsed = 0;
+  const seenFingerprints = new Set();
+  for (let i = 0; i < seeds.length; i++) {
+    const sd = seeds[i];
+    if (!sd || sd.id == null) continue;
+    const av = getAudioVector(rawAudio, sd.id);
+    if (!av) continue;
+    const fp = audioVecFingerprint(av);
+    if (fp && seenFingerprints.has(fp)) continue;
+    if (fp) seenFingerprints.add(fp);
+    if (!accum) {
+      audioDim = av.length;
+      accum = new Float64Array(audioDim);
+    }
+    if (av.length !== audioDim) continue;
+    const baseW = sd.weight != null
+      ? Number(sd.weight)
+      : (useDecay ? Math.pow(0.88, i) : 1.0) * (sd.isFavorite ? 1.4 : 1.0);
+    const w = Math.max(0.1, baseW);
+    posUsed++;
+    for (let d = 0; d < audioDim; d++) accum[d] += av[d] * w;
+  }
+  if (!accum || !posUsed) return null;
+
+  const negSeeds = Array.isArray(negativeSeeds) ? negativeSeeds : [];
+  let negCount = 0;
+  const negAccum = new Float64Array(audioDim);
+  for (const ns of negSeeds) {
+    if (!ns || ns.id == null) continue;
+    const nav = getAudioVector(rawAudio, ns.id);
+    if (!nav || nav.length !== audioDim) continue;
+    negCount++;
+    for (let d = 0; d < audioDim; d++) negAccum[d] += nav[d];
+  }
+  if (negCount > 0) {
+    const negScale = 0.25 / negCount;
+    let posWeightApprox = 0;
+    for (let d = 0; d < audioDim; d++) posWeightApprox += accum[d] * accum[d];
+    const refScale = Math.sqrt(posWeightApprox) || 1;
+    for (let d = 0; d < audioDim; d++) accum[d] -= negAccum[d] * negScale * refScale;
+  }
+
+  let norm = 0;
+  for (let d = 0; d < audioDim; d++) norm += accum[d] * accum[d];
+  norm = Math.sqrt(norm);
+  if (norm <= 1e-8) return null;
+  for (let d = 0; d < audioDim; d++) accum[d] /= norm;
+  return accum;
+}
+
 // ---- 3. Z-Score Standardized Audio Features & K-Means++ ----
 
 function buildAudioVector(song, langSet) {
@@ -527,6 +612,14 @@ function recommend(seeds, candidates, opts = {}) {
 
   // Per-seed TF-IDF vectors + weights (recency decay + favorite boost)
   const useDecay = opts.useRecencyDecay !== false;
+
+  // Optional 512-D CLAP audio vector map + Rocchio audio centroid
+  const rawAudio = opts.audioVectors;
+  const getAudioVec = (songId) => getAudioVector(rawAudio, songId);
+  const seedAudioCentroid = buildAudioCentroid(seeds, rawAudio, negSeeds, useDecay);
+  const hasAudioScore = Boolean(seedAudioCentroid);
+  const rawAudioWeight = opts.audioWeight != null ? Number(opts.audioWeight) : (hasAudioScore ? 0.14 : 0);
+  const audioWeight = hasAudioScore && rawAudioWeight > 0 ? Math.max(0, Math.min(0.85, rawAudioWeight)) : 0;
   const seedVecs = [];
   const centroidVec = new Map();
   let maxSeedWeight = 0;
@@ -621,7 +714,11 @@ function recommend(seeds, candidates, opts = {}) {
     }
 
     const collabN = hasCollab ? (collabMap.get(id) || 0) / maxCollab : 0;
-    if (sim <= 0 && collabN <= 0) continue;
+    const audioVec = rawAudio ? getAudioVec(id) : null;
+    const audioSim = (seedAudioCentroid && audioVec)
+      ? Math.max(0, Math.min(1, vecArrayDot(seedAudioCentroid, audioVec)))
+      : 0;
+    if (sim <= 0 && collabN <= 0 && audioSim < 0.45) continue;
 
     const popN = Math.log1p(Number(s.playCount) || 0) / Math.log1p(maxPop);
 
@@ -631,17 +728,22 @@ function recommend(seeds, candidates, opts = {}) {
     else if (s.year && parseInt(s.year, 10) >= 2020) noveltyScore = 1.05;
 
     const contentScore = Math.min(sim, 1.0);
-    const score = blend.content * contentScore
-                + (hasCollab ? blend.collab * collabN : 0)
-                + blend.pop * popN
-                + blend.novelty * noveltyScore;
+    const baseScore = blend.content * contentScore
+                    + (hasCollab ? blend.collab * collabN : 0)
+                    + blend.pop * popN
+                    + blend.novelty * noveltyScore;
+    const score = audioWeight > 0
+      ? (1 - audioWeight) * baseScore + audioWeight * audioSim
+      : baseScore;
 
     if (score > 0) {
       scored.push({
         song: s,
         vec,
+        audioVec,
         score,
         sim: contentScore,
+        audioSim,
         pop: popN,
         collab: collabN,
         bestSeed
@@ -677,7 +779,12 @@ function recommend(seeds, candidates, opts = {}) {
 
       let maxRedundancy = 0;
       for (const prev of selected) {
-        const red = vecDot(item.vec, prev.vec);
+        const metaRed = vecDot(item.vec, prev.vec);
+        let red = metaRed;
+        if (item.audioVec && prev.audioVec) {
+          const sonicRed = Math.max(0, vecArrayDot(item.audioVec, prev.audioVec));
+          red = 0.65 * metaRed + 0.35 * sonicRed;
+        }
         if (red > maxRedundancy) maxRedundancy = red;
       }
 
@@ -727,6 +834,9 @@ function buildWhyTag(song, seeds, meta = null) {
   }
   if (meta && meta.collab >= 0.45 && meta.sim < 0.25) {
     return 'Listeners with similar taste also played';
+  }
+  if (meta && meta.audioSim >= 0.78 && meta.sim < 0.28) {
+    return 'Sonically similar sound';
   }
   const genre = normalizeStr(song.genre || '');
   if (genre) {
@@ -793,6 +903,8 @@ function buildMixes(seeds, candidates, opts = {}) {
       recentlyPlayedIds: [...usedIds],
       negativeSeeds: opts.negativeSeeds,
       collabScores: opts.collabScores,
+      audioVectors: opts.audioVectors,
+      audioWeight: opts.audioWeight,
       diversity: 0.76,
       seedSalt: ':mix' + (m + 1)
     });
@@ -952,6 +1064,9 @@ module.exports = {
   extractWeightedTerms,
   computeIDF,
   cosine,
+  vecArrayDot,
+  audioVecFingerprint,
+  buildAudioCentroid,
   tfidfVector,
   kmeans,
   kmeansDetailed,

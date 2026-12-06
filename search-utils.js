@@ -441,10 +441,188 @@ function correctQuery(query, vocabulary = []) {
   return { corrected: fixed.join(' '), changed };
 }
 
-// Score & deduplicate search songs combining lexical match, popularity,
-// explicit artist/language user affinity, CTR boost, and skipped-song demotion.
-function rankSearchSongs(songs, query, tasteProfile = null, limit = 30, ctrMap = null) {
-  const normQ = normalizeText(query);
+const SEARCH_LANGUAGES = new Set([
+  'hindi', 'punjabi', 'english', 'tamil', 'telugu', 'malayalam',
+  'kannada', 'bengali', 'marathi', 'bhojpuri', 'haryanvi', 'gujarati', 'urdu'
+]);
+
+const DECADE_MAP = {
+  '60s': [1960, 1969], '70s': [1970, 1979], '80s': [1980, 1989],
+  '90s': [1990, 1999], '00s': [2000, 2009], '2000s': [2000, 2009],
+  '2010s': [2010, 2019], '10s': [2010, 2019], '2020s': [2020, 2029], '20s': [2020, 2029]
+};
+
+/**
+ * Query Understanding: detects whether a query targets an artist ("songs by X",
+ * "X songs", or known artist name), album ("album X", "songs from X", or known album),
+ * language, year/decade, or song title.
+ */
+function parseSearchIntent(rawQuery, hints = {}) {
+  const raw = String(rawQuery || '').trim();
+  const translit = /[\u0900-\u097F\u0A00-\u0A7F]/.test(raw) ? transliterateIndic(raw) : raw;
+  const norm = normalizeText(translit).replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!norm) {
+    return {
+      rawQuery: raw, normalizedQuery: '', intent: 'song',
+      searchTerms: '', artistTarget: null, albumTarget: null,
+      languages: [], yearMin: null, yearMax: null
+    };
+  }
+
+  let intent = null;
+  let artistTarget = null;
+  let albumTarget = null;
+  const languages = [];
+  let yearMin = null;
+  let yearMax = null;
+
+  // 1. Explicit artist triggers ("songs by X", "tracks by X", "X songs", "X hits")
+  let m = norm.match(/^(?:songs?|tracks?|music)\s+(?:by|of)\s+(.+)$/);
+  if (!m) m = norm.match(/^(.+?)\s+(?:all\s+|top\s+|best\s+)?(?:songs?|tracks?|playlist|hits)$/);
+  if (m) {
+    const cand = m[1].trim();
+    const candToks = cand.split(/\s+/);
+    const allLang = candToks.every((t) => SEARCH_LANGUAGES.has(t) || /^(?:19\d{2}|20\d{2}|\d{2}s|\d{4}s|old|new|latest|sad|romantic|party|love)$/.test(t));
+    if (cand && !allLang) {
+      intent = 'artist';
+      artistTarget = cand;
+    }
+  }
+
+  // 2. Explicit album triggers ("album X", "X album", "songs from X")
+  if (!artistTarget) {
+    let am = norm.match(/^(?:album|movie|soundtrack)\s+(.+)$/);
+    if (!am) am = norm.match(/^(?:songs?\s+)?from\s+(?:album\s+|movie\s+)?(.+)$/);
+    if (!am) am = norm.match(/^(.+?)\s+(?:album|soundtrack|ost)$/);
+    if (am && am[1].trim()) {
+      intent = 'album';
+      albumTarget = am[1].trim();
+    }
+  }
+
+  // 3. Language & Year / Decade extraction
+  const tokens = norm.split(/\s+/).filter(Boolean);
+  const residual = [];
+  for (const tok of tokens) {
+    if (SEARCH_LANGUAGES.has(tok)) {
+      if (!languages.includes(tok)) languages.push(tok);
+      continue;
+    }
+    if (DECADE_MAP[tok]) {
+      [yearMin, yearMax] = DECADE_MAP[tok];
+      continue;
+    }
+    const ym = tok.match(/^(19[5-9]\d|20[0-2]\d)$/);
+    if (ym) {
+      const y = parseInt(ym[1], 10);
+      yearMin = yearMin ? Math.min(yearMin, y) : y;
+      yearMax = yearMax ? Math.max(yearMax, y) : y;
+      continue;
+    }
+    if (['songs', 'song', 'tracks', 'track', 'hits', 'music'].includes(tok)) continue;
+    residual.push(tok);
+  }
+
+  if (artistTarget) {
+    const cleanArtToks = artistTarget.split(/\s+/).filter((t) => !SEARCH_LANGUAGES.has(t) && !DECADE_MAP[t] && !/^(19\d{2}|20\d{2})$/.test(t));
+    artistTarget = cleanArtToks.join(' ').trim() || artistTarget;
+  }
+
+  const effectiveTarget = artistTarget || albumTarget || residual.join(' ').trim();
+
+  // 4. Entity hints (known artists/albums from JioSaavn top lists or catalog vocab)
+  if (!intent && effectiveTarget) {
+    const hintArtists = Array.isArray(hints.artists) ? hints.artists : [];
+    const hintAlbums = Array.isArray(hints.albums) ? hints.albums : [];
+    const isStrongMatch = (entityTitle) => {
+      const en = normalizeText(entityTitle).replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+      if (!en) return false;
+      if (en === norm || en === effectiveTarget) return true;
+      const pk = phoneticKey(en);
+      const qk = phoneticKey(effectiveTarget);
+      if (pk && qk && pk === qk) return true;
+      return effectiveTarget.length >= 5 && levenshtein(en, effectiveTarget) <= 1;
+    };
+    const matchedArt = hintArtists.find((a) => isStrongMatch(a.title || a));
+    const matchedAlb = hintAlbums.find((a) => isStrongMatch(a.title || a));
+    const matchedSong = Array.isArray(hints.songs) && hints.songs.some((sg) => {
+      const clean = String(sg.title || '').replace(/\((?:from|feat|ft|with|version|reprise|unplugged|lofi|remix)[^)]*\)/gi, '').replace(/\[[^\]]*\]/g, '');
+      const sn = normalizeText(clean).replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+      return sn === norm || sn === effectiveTarget;
+    });
+    if (matchedArt && !matchedSong) {
+      intent = 'artist';
+      artistTarget = normalizeText(matchedArt.title || matchedArt).replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+    } else if (matchedAlb && !matchedSong) {
+      intent = 'album';
+      albumTarget = normalizeText(matchedAlb.title || matchedAlb).replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+    }
+  }
+
+  if (!intent) {
+    if (languages.length && !residual.length) intent = 'language';
+    else if (yearMin != null && !residual.length) intent = 'year';
+    else if (languages.length && yearMin != null && !residual.length) intent = 'language';
+    else intent = 'song';
+  }
+
+  return {
+    rawQuery: raw,
+    normalizedQuery: norm,
+    intent,
+    searchTerms: effectiveTarget || norm,
+    artistTarget,
+    albumTarget,
+    languages,
+    yearMin,
+    yearMax
+  };
+}
+
+/**
+ * Bayesian/Laplace smoothed CTR ranking feature combining per-(query, song) CTR
+ * and per-song global CTR + completion quality, with safe legacy Map support.
+ */
+function smoothedCtrScore(songId, ctrData) {
+  if (!ctrData) return 0;
+  const id = String(songId);
+  // Legacy fallback: simple click-count Map
+  if (ctrData instanceof Map) {
+    const clicks = ctrData.get(id) || 0;
+    const smooth = (clicks + 10 * 0.08) / (Math.max(clicks, 1) * 3 + 10);
+    return clicks > 0 ? Math.min(1.6, (smooth - 0.08) * 6 + Math.log1p(clicks) * 0.25) : 0;
+  }
+
+  const PRIOR_CTR = 0.08;
+  const QUERY_ALPHA = 10;
+  const SONG_ALPHA = 20;
+  let boost = 0;
+
+  const qStat = ctrData.byQuery instanceof Map ? ctrData.byQuery.get(id) : null;
+  if (qStat) {
+    const shown = Math.max(qStat.shown || 0, qStat.clicked || 0);
+    const clicked = (qStat.clicked || 0) + 0.5 * (qStat.completed || 0);
+    const qCtr = (clicked + QUERY_ALPHA * PRIOR_CTR) / (shown + QUERY_ALPHA);
+    boost += Math.max(-0.5, Math.min(2.0, (qCtr - PRIOR_CTR) * 7.5));
+  }
+
+  const gStat = ctrData.bySong instanceof Map ? ctrData.bySong.get(id) : null;
+  if (gStat && (gStat.shown || 0) + (gStat.clicked || 0) > 0) {
+    const shown = Math.max(gStat.shown || 0, gStat.clicked || 0);
+    const clicked = gStat.clicked || 0;
+    const gCtr = (clicked + SONG_ALPHA * PRIOR_CTR) / (shown + SONG_ALPHA);
+    const compRate = clicked > 0 ? ((gStat.completed || 0) + 0.5) / (clicked + 2) : 0;
+    boost += Math.max(-0.2, Math.min(0.9, (gCtr - PRIOR_CTR) * 3.5 + compRate * 0.4));
+  }
+
+  return boost;
+}
+
+// Score & deduplicate search songs combining lexical match, query intent alignment,
+// popularity, user taste affinity, smoothed CTR, and skipped-song demotion.
+function rankSearchSongs(songs, query, tasteProfile = null, limit = 30, ctrData = null, intentInfo = null) {
+  const effectiveQuery = (intentInfo && intentInfo.searchTerms) || query;
+  const normQ = normalizeText(effectiveQuery);
   const seenKeys = new Set();
   const scored = [];
 
@@ -487,10 +665,42 @@ function rankSearchSongs(songs, query, tasteProfile = null, limit = 30, ctrMap =
       }
     }
 
-    const clicks = ctrMap ? (ctrMap.get(String(song.id)) || 0) : 0;
-    const ctrBoost = clicks > 0 ? Math.min(1.6, Math.log1p(clicks) * 0.55) : 0;
+    let intentBoost = 0;
+    if (intentInfo) {
+      if (intentInfo.artistTarget) {
+        const targetNorm = intentInfo.artistTarget;
+        const targetPhon = phoneticKey(targetNorm);
+        const arts = artistList(song).map((a) => normalizeText(a).replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim());
+        const primaryMatch = arts[0] && (arts[0] === targetNorm || arts[0].includes(targetNorm) || (targetPhon && phoneticKey(arts[0]) === targetPhon));
+        const anyMatch = arts.some((a) => a === targetNorm || a.includes(targetNorm) || (targetPhon && phoneticKey(a) === targetPhon));
+        if (primaryMatch) intentBoost += 4.2;
+        else if (anyMatch) intentBoost += 2.6;
+        else intentBoost -= 1.0;
+      }
+      if (intentInfo.albumTarget) {
+        const albNorm = normalizeText(song.album || '').replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+        if (albNorm && (albNorm === intentInfo.albumTarget || albNorm.includes(intentInfo.albumTarget) || phoneticKey(albNorm) === phoneticKey(intentInfo.albumTarget))) {
+          intentBoost += 3.5;
+        }
+      }
+      if (intentInfo.languages && intentInfo.languages.length) {
+        const sLang = normalizeText(song.language || '');
+        if (sLang && intentInfo.languages.includes(sLang)) intentBoost += 2.2;
+        else if (sLang && intentInfo.intent === 'language') intentBoost -= 1.2;
+      }
+      if (intentInfo.yearMin != null) {
+        const sy = parseInt(song.year, 10);
+        if (sy && sy >= intentInfo.yearMin && sy <= (intentInfo.yearMax || intentInfo.yearMin)) {
+          intentBoost += 1.8;
+        } else if (sy && intentInfo.intent === 'year') {
+          intentBoost -= 1.0;
+        }
+      }
+    }
 
-    const total = lexical * 1.4 + pop + rankPrior + tasteBoost + ctrBoost - skipPenalty;
+    const ctrBoost = smoothedCtrScore(song.id, ctrData);
+
+    const total = lexical * 1.4 + intentBoost + pop + rankPrior + tasteBoost + ctrBoost - skipPenalty;
     scored.push({ song, total });
   }
 
@@ -499,15 +709,17 @@ function rankSearchSongs(songs, query, tasteProfile = null, limit = 30, ctrMap =
 }
 
 // Choose a single Spotify-style "Top Result" across songs, artists, albums, playlists.
-function pickTopResult(query, songs = [], artists = [], albums = [], playlists = []) {
+function pickTopResult(query, songs = [], artists = [], albums = [], playlists = [], intentInfo = null) {
   const normQ = normalizeText(query);
   if (!normQ) return null;
   const candidates = [];
 
   const topArtist = artists[0];
   if (topArtist) {
-    const s = scoreSearchRow({ title: topArtist.title }, normQ) +
-      (normalizeText(topArtist.title) === normQ ? 2.5 : 0.8);
+    const intentBonus = intentInfo && intentInfo.intent === 'artist' ? 4.0 : 0;
+    const matchKey = (intentInfo && intentInfo.artistTarget) || normQ;
+    const s = scoreSearchRow({ title: topArtist.title }, matchKey) +
+      (normalizeText(topArtist.title) === matchKey ? 2.5 : 0.8) + intentBonus;
     candidates.push({ score: s, entity: topArtist });
   }
   const topSong = songs[0];
@@ -526,8 +738,10 @@ function pickTopResult(query, songs = [], artists = [], albums = [], playlists =
   }
   const topAlbum = albums[0];
   if (topAlbum) {
+    const intentBonus = intentInfo && intentInfo.intent === 'album' ? 3.5 : 0;
+    const matchKey = (intentInfo && intentInfo.albumTarget) || normQ;
     candidates.push({
-      score: scoreSearchRow({ title: topAlbum.title, artist: topAlbum.subtitle }, normQ),
+      score: scoreSearchRow({ title: topAlbum.title, artist: topAlbum.subtitle }, matchKey) + intentBonus,
       entity: topAlbum
     });
   }
@@ -563,6 +777,8 @@ module.exports = {
   buildUserTasteProfile,
   expandMoodQuery,
   correctQuery,
+  parseSearchIntent,
+  smoothedCtrScore,
   rankSearchSongs,
   pickTopResult
 };

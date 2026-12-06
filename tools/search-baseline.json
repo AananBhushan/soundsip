@@ -1,0 +1,75 @@
+{
+  "mode": "Supabase Catalog (6000 songs)",
+  "baseline": {
+    "queries": 100,
+    "intentAccuracy": 0.47,
+    "successAt5": 0.84,
+    "mrrAt10": 0.8108
+  },
+  "track3": {
+    "summary": {
+      "queries": 100,
+      "intentAccuracy": 0.93,
+      "successAt5": 0.97,
+      "mrrAt10": 0.955
+    },
+    "categories": {
+      "exact_song": {
+        "queries": 25,
+        "intentAccuracy": 0.96,
+        "successAt5": 1,
+        "mrrAt10": 1
+      },
+      "typo": {
+        "queries": 20,
+        "intentAccuracy": 0.8,
+        "successAt5": 0.95,
+        "mrrAt10": 0.9125
+      },
+      "artist": {
+        "queries": 20,
+        "intentAccuracy": 1,
+        "successAt5": 1,
+        "mrrAt10": 1
+      },
+      "album": {
+        "queries": 15,
+        "intentAccuracy": 1,
+        "successAt5": 1,
+        "mrrAt10": 1
+      },
+      "lang_year": {
+        "queries": 10,
+        "intentAccuracy": 1,
+        "successAt5": 1,
+        "mrrAt10": 1
+      },
+      "translit": {
+        "queries": 10,
+        "intentAccuracy": 0.8,
+        "successAt5": 0.8,
+        "mrrAt10": 0.725
+      }
+    },
+    "misses": [
+      {
+        "query": "hawaiyen",
+        "category": "typo",
+        "gotIntent": "song",
+        "topTitle": "Chale Jaise Hawaien"
+      },
+      {
+        "query": "तुम ही हो",
+        "category": "translit",
+        "gotIntent": "song",
+        "topTitle": "Wajah Tum Ho"
+      },
+      {
+        "query": "tumhi ho",
+        "category": "translit",
+        "gotIntent": "song",
+        "topTitle": "Tumhe Jo Maine Dekha (From \"Main Hoon Na\")"
+      }
+    ]
+  }
+}
