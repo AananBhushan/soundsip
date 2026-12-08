@@ -3532,12 +3532,27 @@ app.get('/api/jiosaavn/album', async (req, res) => {
       .map(jiosaavnToSong)
       .filter((s) => s.file)
       .map(toClientHybridSong);
+    const primaryArtists = (d.artists && Array.isArray(d.artists.primary)) ? d.artists.primary : [];
+    const primaryArtist = decodeEntities(
+      (primaryArtists[0] && primaryArtists[0].name) ||
+      (songs[0] && String(songs[0].artist || '').split(',')[0].trim()) ||
+      ''
+    );
+    const primaryArtistId = String(
+      (primaryArtists[0] && primaryArtists[0].id) ||
+      (songs[0] && Array.isArray(songs[0].artistIds) && songs[0].artistIds[0]) ||
+      ''
+    ).trim();
+    const year = String(d.year || (songs[0] && songs[0].year) || '').trim();
     res.json({
       id: String(d.id || id),
       title: decodeEntities(d.name || d.title || 'Album'),
-      subtitle: d.year ? `Album • ${d.year}` : (d.language || 'Album'),
+      subtitle: year ? `Album • ${year}` : (d.language || 'Album'),
       cover: pickBestImage(d.image),
       type: 'album',
+      year,
+      primaryArtist,
+      primaryArtistId,
       items: songs
     });
   } catch (err) {
@@ -3545,28 +3560,116 @@ app.get('/api/jiosaavn/album', async (req, res) => {
   }
 });
 
+function formatListenerCount(raw) {
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return '';
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M listeners`;
+  if (n >= 1_000) return `${Math.round(n / 1_000)}K listeners`;
+  return `${n} listeners`;
+}
+
 app.get('/api/jiosaavn/artist', async (req, res) => {
   try {
     const id = String(req.query.id || '').trim();
     if (!id) return res.status(400).json({ error: 'id is required' });
-    const body = await jiosaavnRequest('/api/artists/' + encodeURIComponent(id) + '?songCount=25');
+    const body = await jiosaavnRequest('/api/artists/' + encodeURIComponent(id) + '?songCount=40&albumCount=20');
     const d = (body && body.data) || {};
+    const artistTitle = decodeEntities(d.name || 'Artist');
+    const artistTitleLower = artistTitle.trim().toLowerCase();
     const rawTracks = [...(Array.isArray(d.topSongs) ? d.topSongs : []), ...(Array.isArray(d.singles) ? d.singles : [])];
     const seen = new Set();
     const items = [];
+    const relCounts = new Map();
+
     for (const r of rawTracks) {
       const s = jiosaavnToSong(r);
       if (!s.file || seen.has(String(s.id))) continue;
       seen.add(String(s.id));
-      items.push(toClientHybridSong(s));
+      const clientSong = toClientHybridSong(s);
+      items.push(clientSong);
+
+      const rawArtists = [
+        ...((r.artists && Array.isArray(r.artists.primary)) ? r.artists.primary : []),
+        ...((r.artists && Array.isArray(r.artists.featured)) ? r.artists.featured : [])
+      ];
+      for (const a of rawArtists) {
+        const aName = decodeEntities(a && a.name ? String(a.name) : '').trim();
+        const aId = a && a.id ? String(a.id).trim() : '';
+        if (!aName || aId === id || aName.toLowerCase() === artistTitleLower) continue;
+        const key = aId || aName.toLowerCase();
+        const prev = relCounts.get(key) || {
+          type: 'artist',
+          id: aId || aName,
+          title: aName,
+          subtitle: 'Artist',
+          cover: pickBestImage(a.image) || clientSong.cover || null,
+          count: 0
+        };
+        if (!prev.cover && clientSong.cover) prev.cover = clientSong.cover;
+        prev.count += 1;
+        relCounts.set(key, prev);
+      }
     }
+
+    const seenAlb = new Set();
+    const albums = [];
+    for (const a of (Array.isArray(d.topAlbums) ? d.topAlbums : [])) {
+      const aId = a && a.id ? String(a.id).trim() : '';
+      const aTitle = decodeEntities((a && (a.name || a.title)) || '').trim();
+      if (!aId || !aTitle || seenAlb.has(aId)) continue;
+      seenAlb.add(aId);
+      const yr = a.year ? String(a.year).trim() : '';
+      albums.push({
+        type: 'album',
+        id: aId,
+        title: aTitle,
+        subtitle: yr || (a.language ? String(a.language) : 'Album'),
+        cover: pickBestImage(a.image) || null
+      });
+    }
+    if (!albums.length) {
+      for (const s of items) {
+        const albTitle = String(s.album || '').trim();
+        const albId = String(s.albumId || '').trim();
+        if (!albTitle || (!albId && seenAlb.has(albTitle.toLowerCase()))) continue;
+        const k = albId || albTitle.toLowerCase();
+        if (seenAlb.has(k)) continue;
+        seenAlb.add(k);
+        albums.push({
+          type: 'album',
+          id: albId || albTitle,
+          title: albTitle,
+          subtitle: s.year ? String(s.year) : 'Album',
+          cover: s.cover || null
+        });
+        if (albums.length >= 16) break;
+      }
+    }
+
+    const simFromApi = Array.isArray(d.similarArtists) ? d.similarArtists : [];
+    const relatedArtists = simFromApi.length
+      ? simFromApi.slice(0, 12).map((a) => ({
+          type: 'artist',
+          id: String(a.id || a.name || ''),
+          title: decodeEntities(a.name || 'Artist'),
+          subtitle: 'Artist',
+          cover: pickBestImage(a.image) || null
+        })).filter((a) => a.id)
+      : [...relCounts.values()]
+          .sort((a, b) => b.count - a.count)
+          .slice(0, 12)
+          .map(({ count: _c, ...rest }) => rest);
+
+    const listenerLabel = formatListenerCount(d.fanCount);
     res.json({
       id: String(d.id || id),
-      title: decodeEntities(d.name || 'Artist'),
-      subtitle: d.fanCount ? `${d.fanCount} listeners` : (d.dominantLanguage || 'Artist'),
+      title: artistTitle,
+      subtitle: listenerLabel || (d.dominantLanguage || 'Artist'),
       cover: pickBestImage(d.image),
       type: 'artist',
-      items
+      items,
+      albums,
+      relatedArtists
     });
   } catch (err) {
     res.status(502).json({ error: err.message });
