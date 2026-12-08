@@ -596,11 +596,17 @@ function toClientSong(row) {
 // objects (already-formed file/cover URLs) so hybrid mixed recs keep streams.
 function toClientHybridSong(row) {
   const jio = row.isJioSaavn;
+  const artistIds = Array.isArray(row.artistIds)
+    ? row.artistIds.map((x) => String(x || '').trim()).filter(Boolean)
+    : (Array.isArray(row.artist_ids) ? row.artist_ids.map((x) => String(x || '').trim()).filter(Boolean) : []);
+  const albumId = String(row.albumId || row.album_id || '').trim();
   return {
     id: row.id,
     title: row.title,
     artist: row.artist,
+    artistIds,
     album: row.album || '',
+    albumId,
     duration: row.duration || 0,
     file: row.file || (jio ? '' : storageUrl('songs', row.file_path)),
     cover: row.cover || (jio ? '' : storageUrl('covers', row.cover_path)),
@@ -4700,6 +4706,91 @@ app.delete('/api/favorites', async (req, res) => {
   }
 });
 
+// ---------- Followed Artists ----------
+
+function normalizeFollowArtistKey(name) {
+  return String(name || '').trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+app.get('/api/artists/follow', async (req, res) => {
+  try {
+    if (!requireSupabase(res)) return;
+    const uid = uuidOrNull(req.query.uid);
+    if (!uid) return res.status(400).json({ error: 'uid is required.' });
+    try {
+      const rows = await supabaseGet(
+        'followed_artists?select=artist_key,artist_name,artist_id,cover_url,created_at&user_id=eq.' +
+          encodeURIComponent(uid) + '&order=created_at.desc'
+      );
+      res.json({ items: Array.isArray(rows) ? rows : [] });
+    } catch (err) {
+      if (isMissingDbObject(err)) return res.json({ items: [], migrationRequired: true });
+      throw err;
+    }
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/artists/follow', async (req, res) => {
+  try {
+    if (!requireSupabase(res)) return;
+    const b = req.body || {};
+    const actor = await resolveActor(req, b);
+    const artistName = String(b.artist_name || b.artistName || '').trim();
+    const artistKey = normalizeFollowArtistKey(b.artist_key || b.artistKey || artistName);
+    if (!actor || !artistKey || !artistName) {
+      return res.status(400).json({ error: 'user_id and artist_name are required.' });
+    }
+    const up = await supabaseReq(
+      'POST',
+      'followed_artists?on_conflict=user_id,artist_key',
+      {
+        user_id: actor,
+        artist_key: artistKey,
+        artist_name: artistName,
+        artist_id: b.artist_id || b.artistId || null,
+        cover_url: b.cover_url || b.coverUrl || null
+      },
+      { prefer: 'resolution=merge-duplicates,return=minimal' }
+    );
+    if (!up.ok) {
+      if (isMissingDbObject(up)) {
+        return res.json({ ok: true, following: true, artist_key: artistKey, migrationRequired: true });
+      }
+      return res.status(up.status || 500).json({ error: (up.body && up.body.message) || 'Could not follow artist.' });
+    }
+    invalidateUserRecs(actor);
+    res.json({ ok: true, following: true, artist_key: artistKey });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.delete('/api/artists/follow', async (req, res) => {
+  try {
+    if (!requireSupabase(res)) return;
+    const b = req.body || {};
+    const actor = await resolveActor(req, b);
+    const rawKey = req.query.artist_key || req.query.artist_name || b.artist_key || b.artistKey || b.artist_name || b.artistName;
+    const artistKey = normalizeFollowArtistKey(rawKey);
+    if (!actor || !artistKey) {
+      return res.status(400).json({ error: 'user_id and artist_name are required.' });
+    }
+    const del = await supabaseReq(
+      'DELETE',
+      'followed_artists?user_id=eq.' + encodeURIComponent(actor) + '&artist_key=eq.' + encodeURIComponent(artistKey)
+    );
+    if (!del.ok && !isMissingDbObject(del)) {
+      return res.status(del.status || 500).json({ error: (del.body && del.body.message) || 'Could not unfollow artist.' });
+    }
+    invalidateUserRecs(actor);
+    res.json({ ok: true, following: false, artist_key: artistKey });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // ---------- Recently played ----------
 
 app.get('/api/recent', async (req, res) => {
@@ -5448,6 +5539,38 @@ app.post('/api/bond/sessions/:code/queue/reorder', (req, res) => {
     broadcastBond(session, 'state');
   }
   res.json({ session: serializeBondSession(session) });
+});
+
+// ---------- Desktop Auto-Update Manifest ----------
+app.get('/api/desktop/latest', (_req, res) => {
+  if (process.env.SOUNDSIP_DESKTOP_MANIFEST_JSON) {
+    try {
+      return res.json(JSON.parse(process.env.SOUNDSIP_DESKTOP_MANIFEST_JSON));
+    } catch (err) {
+      return res.status(500).json({ error: 'Invalid desktop manifest configuration' });
+    }
+  }
+  const version = (process.env.SOUNDSIP_DESKTOP_VERSION || '0.1.0').trim();
+  const releaseNotes =
+    process.env.SOUNDSIP_DESKTOP_NOTES ||
+    'SoundSip Desktop Beta release with instant streaming, Spotify-style navigation, virtualized lists, and Light theme polish.';
+  const publishedAt = process.env.SOUNDSIP_DESKTOP_PUBLISHED_AT || '2026-12-06T00:00:00Z';
+  const platforms = {};
+  if (process.env.SOUNDSIP_DESKTOP_WIN_URL) {
+    platforms['windows-x86_64'] = {
+      url: process.env.SOUNDSIP_DESKTOP_WIN_URL.trim(),
+      sha256: (process.env.SOUNDSIP_DESKTOP_WIN_SHA256 || '').trim(),
+      size_bytes: Number(process.env.SOUNDSIP_DESKTOP_WIN_SIZE || 0) || 0,
+      kind: 'installer',
+    };
+  }
+  return res.json({
+    version,
+    tag: `v${version}`,
+    published_at: publishedAt,
+    release_notes: releaseNotes,
+    platforms,
+  });
 });
 
 // ---------- JioSaavn API passthrough ----------
