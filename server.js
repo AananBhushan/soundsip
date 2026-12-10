@@ -27,6 +27,11 @@ const { SessionModel, detectSkipBurst, rankHomeRails, hourBucketOf } = require('
 const feedback = require('./feedback');
 const { ImpressionStore, composeRails } = require('./novelty');
 const playlistImport = require('./playlist-import');
+const {
+  buildCorsOptions,
+  createRateLimiter,
+  requireAuthedActor: requireAuthedActorHelper
+} = require('./security');
 // Lexical, fuzzy, phonetic, and personalized search helpers.
 const {
   decodeEntities,
@@ -75,8 +80,33 @@ const FCM_URL = 'https://fcm.googleapis.com/v1/projects/';
 const FCM_CHANNEL_ID = 'battle_push';
 
 // ---------- Middleware ----------
-app.use(cors());
+app.set('trust proxy', 1);
+app.use(cors(buildCorsOptions()));
 app.use(express.json());
+
+const authLimiter = createRateLimiter({
+  windowMs: 15 * 60_000,
+  max: 30,
+  keyPrefix: 'auth',
+  message: 'Too many auth requests, please wait a few minutes.'
+});
+const aiJudgeLimiter = createRateLimiter({
+  windowMs: 60_000,
+  max: 20,
+  keyPrefix: 'judge',
+  message: 'Too many judge requests, please slow down.'
+});
+const searchApiLimiter = createRateLimiter({
+  windowMs: 60_000,
+  max: 120,
+  keyPrefix: 'search',
+  message: 'Too many search/catalog requests, please slow down.'
+});
+
+app.use('/api/auth', authLimiter);
+app.use('/api/battle/judge', aiJudgeLimiter);
+app.use('/api/search', searchApiLimiter);
+app.use('/api/jiosaavn', searchApiLimiter);
 
 // ---------- Health / Status ----------
 
@@ -3761,6 +3791,12 @@ async function resolveActor(req, body = {}) {
   return uuidOrNull(body.user_id);
 }
 
+// Strict actor check for private user data: requires verified Bearer token
+// and rejects mismatched `?uid=` query parameters.
+async function requireAuthedActor(req, res) {
+  return requireAuthedActorHelper(req, res, getAuthedUser, uuidOrNull);
+}
+
 function goTrueHeaders(token) {
   const h = { apikey: SUPABASE_SERVICE_KEY };
   if (token) h.Authorization = 'Bearer ' + token;
@@ -4395,8 +4431,8 @@ app.get('/api/library/songs', async (req, res) => {
 app.post('/api/library/songs', async (req, res) => {
   try {
     if (!requireSupabase(res)) return;
-    const actor = await resolveActor(req, req.body || {});
-    if (!actor) return res.status(401).json({ error: 'You must be logged in to upload songs.' });
+    const actor = await requireAuthedActor(req, res);
+    if (!actor) return;
     const { title, artist, album, duration, file_path, cover_path, storage_path } = req.body || {};
     if (!title || !artist) return res.status(400).json({ error: 'Title and artist are required.' });
 
@@ -4423,8 +4459,8 @@ app.post('/api/library/songs', async (req, res) => {
 app.delete('/api/library/songs/:id', async (req, res) => {
   try {
     if (!requireSupabase(res)) return;
-    const actor = await resolveActor(req);
-    if (!actor) return res.status(401).json({ error: 'You must be logged in to delete songs.' });
+    const actor = await requireAuthedActor(req, res);
+    if (!actor) return;
     const id = req.params.id;
     const rows = await supabaseGet(
       'songs?select=storage_path&id=eq.' + encodeURIComponent(id) + '&uploader_id=eq.' + encodeURIComponent(actor) + '&limit=1'
@@ -4456,7 +4492,8 @@ app.delete('/api/library/songs/:id', async (req, res) => {
 app.get('/api/playlists', async (req, res) => {
   try {
     if (!requireSupabase(res)) return;
-    const uid = uuidOrNull(req.query.uid);
+    const authed = await getAuthedUser(req);
+    const uid = authed && authed.id ? authed.id : null;
     const all = await supabaseGet('playlists?select=id,name,description,cover_path,user_id,is_public');
     const allowed = (all || []).filter(pl =>
       pl.is_public !== false || pl.user_id == null || (uid && pl.user_id === uid)
@@ -4482,8 +4519,8 @@ function newPlaylistId() {
 app.post('/api/playlists', async (req, res) => {
   try {
     if (!requireSupabase(res)) return;
-    const actor = await resolveActor(req, req.body || {});
-    if (!actor) return res.status(401).json({ error: 'You must be logged in to create playlists.' });
+    const actor = await requireAuthedActor(req, res);
+    if (!actor) return;
     const { name, description, is_public } = req.body || {};
     const trimmed = String(name || '').trim();
     if (!trimmed) return res.status(400).json({ error: 'Playlist name is required.' });
@@ -4508,11 +4545,8 @@ app.post('/api/playlists', async (req, res) => {
 // Ownership guard for playlist writes: curated rows are read-only; a logged-in
 // user may only touch their own playlists.
 async function assertPlaylistOwner(req, res, playlistId) {
-  const actor = await resolveActor(req, req.body || {});
-  if (!actor) {
-    res.status(401).json({ error: 'You must be logged in to modify playlists.' });
-    return null;
-  }
+  const actor = await requireAuthedActor(req, res);
+  if (!actor) return null;
   const rows = await supabaseGet(
     'playlists?select=user_id&id=eq.' + encodeURIComponent(playlistId) + '&limit=1'
   );
@@ -4670,8 +4704,8 @@ app.post('/api/playlists/import/parse', async (req, res) => {
 app.post('/api/playlists/import', async (req, res) => {
   try {
     if (!requireSupabase(res)) return;
-    const actor = await resolveActor(req, req.body || {});
-    if (!actor) return res.status(401).json({ error: 'You must be logged in to import playlists.' });
+    const actor = await requireAuthedActor(req, res);
+    if (!actor) return;
 
     const { url, content, formatHint, playlistName, description, is_public, tracks: rawTracks } = req.body || {};
     let parsedMeta = { playlistName: null, platform: 'file', tracks: [] };
@@ -4755,8 +4789,8 @@ app.post('/api/playlists/import', async (req, res) => {
 app.get('/api/favorites', async (req, res) => {
   try {
     if (!requireSupabase(res)) return;
-    const uid = uuidOrNull(req.query.uid);
-    if (!uid) return res.status(400).json({ error: 'uid is required.' });
+    const uid = await requireAuthedActor(req, res);
+    if (!uid) return;
     const rows = await supabaseGet(
       'favorites?select=song_id,song_type,song_snapshot&user_id=eq.' + encodeURIComponent(uid)
     );
@@ -4769,10 +4803,11 @@ app.get('/api/favorites', async (req, res) => {
 app.put('/api/favorites', async (req, res) => {
   try {
     if (!requireSupabase(res)) return;
-    const actor = await resolveActor(req, req.body || {});
+    const actor = await requireAuthedActor(req, res);
+    if (!actor) return;
     const { song_id, song_type, song_snapshot } = req.body || {};
-    if (!actor || song_id === undefined || song_id === null) {
-      return res.status(400).json({ error: 'user_id and song_id are required.' });
+    if (song_id === undefined || song_id === null) {
+      return res.status(400).json({ error: 'song_id is required.' });
     }
     const upd = await supabaseReq('POST', 'favorites?on_conflict=user_id,song_id', {
       user_id: actor,
@@ -4793,10 +4828,11 @@ app.put('/api/favorites', async (req, res) => {
 app.delete('/api/favorites', async (req, res) => {
   try {
     if (!requireSupabase(res)) return;
-    const actor = await resolveActor(req, req.body || {});
+    const actor = await requireAuthedActor(req, res);
+    if (!actor) return;
     const { song_id } = req.body || {};
-    if (!actor || song_id === undefined || song_id === null) {
-      return res.status(400).json({ error: 'user_id and song_id are required.' });
+    if (song_id === undefined || song_id === null) {
+      return res.status(400).json({ error: 'song_id is required.' });
     }
     const del = await supabaseReq('DELETE', 'favorites?user_id=eq.' + encodeURIComponent(actor) + '&song_id=eq.' + encodeURIComponent(song_id));
     if (!del.ok) {
@@ -4818,8 +4854,8 @@ function normalizeFollowArtistKey(name) {
 app.get('/api/artists/follow', async (req, res) => {
   try {
     if (!requireSupabase(res)) return;
-    const uid = uuidOrNull(req.query.uid);
-    if (!uid) return res.status(400).json({ error: 'uid is required.' });
+    const uid = await requireAuthedActor(req, res);
+    if (!uid) return;
     try {
       const rows = await supabaseGet(
         'followed_artists?select=artist_key,artist_name,artist_id,cover_url,created_at&user_id=eq.' +
@@ -4839,11 +4875,12 @@ app.post('/api/artists/follow', async (req, res) => {
   try {
     if (!requireSupabase(res)) return;
     const b = req.body || {};
-    const actor = await resolveActor(req, b);
+    const actor = await requireAuthedActor(req, res);
+    if (!actor) return;
     const artistName = String(b.artist_name || b.artistName || '').trim();
     const artistKey = normalizeFollowArtistKey(b.artist_key || b.artistKey || artistName);
-    if (!actor || !artistKey || !artistName) {
-      return res.status(400).json({ error: 'user_id and artist_name are required.' });
+    if (!artistKey || !artistName) {
+      return res.status(400).json({ error: 'artist_name is required.' });
     }
     const up = await supabaseReq(
       'POST',
@@ -4874,11 +4911,12 @@ app.delete('/api/artists/follow', async (req, res) => {
   try {
     if (!requireSupabase(res)) return;
     const b = req.body || {};
-    const actor = await resolveActor(req, b);
+    const actor = await requireAuthedActor(req, res);
+    if (!actor) return;
     const rawKey = req.query.artist_key || req.query.artist_name || b.artist_key || b.artistKey || b.artist_name || b.artistName;
     const artistKey = normalizeFollowArtistKey(rawKey);
-    if (!actor || !artistKey) {
-      return res.status(400).json({ error: 'user_id and artist_name are required.' });
+    if (!artistKey) {
+      return res.status(400).json({ error: 'artist_name is required.' });
     }
     const del = await supabaseReq(
       'DELETE',
@@ -4899,8 +4937,8 @@ app.delete('/api/artists/follow', async (req, res) => {
 app.get('/api/recent', async (req, res) => {
   try {
     if (!requireSupabase(res)) return;
-    const uid = uuidOrNull(req.query.uid);
-    if (!uid) return res.status(400).json({ error: 'uid is required.' });
+    const uid = await requireAuthedActor(req, res);
+    if (!uid) return;
     const limit = Math.min(Number(req.query.limit) || 50, 200);
     const rows = await supabaseGet(
       'recently_played?select=song_id,song_type,song_snapshot,played_at&user_id=eq.' +
@@ -4915,10 +4953,11 @@ app.get('/api/recent', async (req, res) => {
 app.put('/api/recent', async (req, res) => {
   try {
     if (!requireSupabase(res)) return;
-    const actor = await resolveActor(req, req.body || {});
+    const actor = await requireAuthedActor(req, res);
+    if (!actor) return;
     const { song_id, song_type, song_snapshot, played_at } = req.body || {};
-    if (!actor || song_id === undefined || song_id === null) {
-      return res.status(400).json({ error: 'user_id and song_id are required.' });
+    if (song_id === undefined || song_id === null) {
+      return res.status(400).json({ error: 'song_id is required.' });
     }
     const upd = await supabaseReq('POST', 'recently_played?on_conflict=user_id,song_id', {
       user_id: actor,
