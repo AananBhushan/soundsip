@@ -678,7 +678,20 @@ function recommend(seeds, candidates, opts = {}) {
   }
 
   const maxPop = Math.max(1, ...pool.map((s) => Number(s.playCount) || 0));
-  const blend = hasCollab ? BLEND_WITH_COLLAB : BLEND_CONTENT_ONLY;
+  let blend = hasCollab ? BLEND_WITH_COLLAB : BLEND_CONTENT_ONLY;
+  if (hasCollab && opts.collabUsersCount != null) {
+    const u = Math.max(0, Number(opts.collabUsersCount) || 0);
+    // Dampen ALS collab weight when active user base is small (< 25 users)
+    const scale = Math.min(1, Math.max(0.36, u / 25));
+    const collabW = +(BLEND_WITH_COLLAB.collab * scale).toFixed(4);
+    const freed = BLEND_WITH_COLLAB.collab - collabW;
+    blend = {
+      content: +(BLEND_WITH_COLLAB.content + freed).toFixed(4),
+      collab: collabW,
+      pop: BLEND_WITH_COLLAB.pop,
+      novelty: BLEND_WITH_COLLAB.novelty
+    };
+  }
 
   // Score candidates
   const scored = [];

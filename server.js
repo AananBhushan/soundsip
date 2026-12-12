@@ -1286,9 +1286,11 @@ async function fetchAudioCandidates(seeds, excludeIds = [], matchCount = 60, neg
     const centroid = hybridRec.buildAudioCentroid(posSeeds, vecMap, negSeeds, true);
     if (!centroid) return [];
 
+    // Over-fetch from audio embeddings (71k) before filtering to canonical catalog rows (45k)
+    const rpcMatchCount = Math.min(Math.max(matchCount * 2, 80), 120);
     const matches = await supabaseRpc('match_jiosaavn_audio', {
       query_embedding: toVectorLiteral(Array.from(centroid)),
-      match_count: matchCount,
+      match_count: rpcMatchCount,
       exclude_ids: (excludeIds || []).slice(0, 150).map(String)
     }, { baseUrl: SUPABASE_AUDIO_URL, apiKey: SUPABASE_AUDIO_KEY });
     const matchedIds = (Array.isArray(matches) ? matches : [])

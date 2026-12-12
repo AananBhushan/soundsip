@@ -98,6 +98,7 @@ function phoneticKey(str) {
     .replace(/ph/g, 'f')
     .replace(/sh/g, 's')
     .replace(/([kgbtdc])h/g, '$1')
+    .replace(/(?:ai|ei|ay|ey|ie|iy)+/g, 'i')
     .replace(/ee/g, 'i')
     .replace(/oo/g, 'u')
     .replace(/aa/g, 'a')
