@@ -6,7 +6,9 @@ const {
   parseAllowedOrigins,
   buildCorsOptions,
   createRateLimiter,
-  requireAuthedActor
+  requireAuthedActor,
+  securityHeadersMiddleware,
+  requireAdminKey
 } = require('../security');
 
 function mockRes() {
@@ -151,4 +153,46 @@ test('requireAuthedActor rejects missing auth and mismatched uid', async () => {
   );
   assert.equal(a3, userA);
   assert.equal(r3.statusCode, 200);
+});
+
+test('securityHeadersMiddleware sets baseline hardening headers', () => {
+  const res = mockRes();
+  let nextCalled = false;
+  securityHeadersMiddleware({}, res, () => {
+    nextCalled = true;
+  });
+  assert.equal(nextCalled, true);
+  assert.equal(res.headers['X-Content-Type-Options'], 'nosniff');
+  assert.equal(res.headers['X-Frame-Options'], 'DENY');
+  assert.equal(res.headers['Referrer-Policy'], 'no-referrer');
+});
+
+test('requireAdminKey enforces x-admin-key or Bearer token when configured', () => {
+  const open = requireAdminKey('');
+  let passed = false;
+  open({ headers: {} }, mockRes(), () => {
+    passed = true;
+  });
+  assert.equal(passed, true);
+
+  const locked = requireAdminKey('secret-123');
+  const deniedRes = mockRes();
+  let deniedNext = false;
+  locked({ headers: {} }, deniedRes, () => {
+    deniedNext = true;
+  });
+  assert.equal(deniedNext, false);
+  assert.equal(deniedRes.statusCode, 403);
+
+  let headerOk = false;
+  locked({ headers: { 'x-admin-key': 'secret-123' } }, mockRes(), () => {
+    headerOk = true;
+  });
+  assert.equal(headerOk, true);
+
+  let bearerOk = false;
+  locked({ headers: { authorization: 'Bearer secret-123' } }, mockRes(), () => {
+    bearerOk = true;
+  });
+  assert.equal(bearerOk, true);
 });

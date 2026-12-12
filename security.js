@@ -120,10 +120,42 @@ async function requireAuthedActor(req, res, getAuthedUserFn, uuidOrNullFn) {
   return authed.id;
 }
 
+function securityHeadersMiddleware(_req, res, next) {
+  if (res && typeof res.setHeader === 'function') {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('X-DNS-Prefetch-Control', 'off');
+    res.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
+    if (process.env.NODE_ENV === 'production') {
+      res.setHeader('Strict-Transport-Security', 'max-age=15552000; includeSubDomains');
+    }
+  }
+  return next();
+}
+
+/**
+ * Guard internal/diagnostic endpoints with `ADMIN_API_KEY` when configured.
+ * If `ADMIN_API_KEY` is unset, allows requests (preserving local dev compatibility).
+ */
+function requireAdminKey(envKey = process.env.ADMIN_API_KEY) {
+  return function adminKeyMiddleware(req, res, next) {
+    const expected = String(envKey || '').trim();
+    if (!expected) return next();
+    const header = (req && req.headers && req.headers['x-admin-key']) || '';
+    const bearer = (req && req.headers && req.headers.authorization) || '';
+    const token = bearer.startsWith('Bearer ') ? bearer.slice(7).trim() : '';
+    if (header === expected || token === expected) return next();
+    return res.status(403).json({ error: 'Admin key required.' });
+  };
+}
+
 module.exports = {
   parseAllowedOrigins,
   buildCorsOptions,
   getClientIp,
   createRateLimiter,
-  requireAuthedActor
+  requireAuthedActor,
+  securityHeadersMiddleware,
+  requireAdminKey
 };
