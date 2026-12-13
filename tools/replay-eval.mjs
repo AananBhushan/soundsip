@@ -245,7 +245,7 @@ function evaluate(dataset) {
     // Score across real catalog via hybridRec (simulating Track 2 retrieval + canonical dedup + ranking)
     const trainPlayedSongs = [...trainPlayedIds].map((id) => catalogById.get(id)).filter(Boolean);
     const recs = hybridRec.recommend(seeds.slice(0, 30), catalog, {
-      limit: 30,
+      limit: 200,
       recentlyPlayedIds: [...trainPlayedIds],
       recentlyPlayedSongs: trainPlayedSongs,
       negativeSeeds,
@@ -260,6 +260,24 @@ function evaluate(dataset) {
     const hit20 = hitsAt(top20, futureCompletions);
     const skip10 = hitsAt(top10, futureSkipped);
     const skip20 = hitsAt(top20, futureSkipped);
+
+    const inPoolCount = [...futureCompletions].filter((id) => catalogById.has(id)).length;
+    const poolRecall = futureCompletions.size ? inPoolCount / futureCompletions.size : 0;
+
+    const rankById = new Map(recs.map((r, idx) => [String(r.song.id), idx + 1]));
+    const foundRanks = [...futureCompletions].map((id) => rankById.get(id)).filter((r) => r != null);
+    const heldOutMeanRank = foundRanks.length
+      ? Number((foundRanks.reduce((a, b) => a + b, 0) / foundRanks.length).toFixed(1))
+      : null;
+
+    const futureArtists = new Set(
+      [...futureCompletions].map((id) => normalizePrimaryArtist(catalogById.get(id))).filter(Boolean)
+    );
+    const futureLangs = new Set(
+      [...futureCompletions].map((id) => normalizeLang(catalogById.get(id))).filter(Boolean)
+    );
+    const artistHitRate10 = top10.some((s) => futureArtists.has(normalizePrimaryArtist(s))) ? 1 : 0;
+    const langHitRate10 = top10.some((s) => futureLangs.has(normalizeLang(s))) ? 1 : 0;
 
     const artistDiv10 = top10.length
       ? new Set(top10.map(normalizePrimaryArtist).filter(Boolean)).size / top10.length
@@ -300,6 +318,10 @@ function evaluate(dataset) {
       hitRate20: hit20 > 0 ? 1 : 0,
       recall10: hit10 / futureCompletions.size,
       recall20: hit20 / futureCompletions.size,
+      poolRecall: Number(poolRecall.toFixed(4)),
+      heldOutMeanRank,
+      artistHitRate10,
+      langHitRate10,
       skipRate10: top10.length ? skip10 / top10.length : 0,
       skipRate20: top20.length ? skip20 / top20.length : 0,
       repeatRate,
@@ -311,6 +333,10 @@ function evaluate(dataset) {
 
   const avg = (field) =>
     perUser.length ? Number((perUser.reduce((s, u) => s + u[field], 0) / perUser.length).toFixed(4)) : 0;
+  const avgNonNull = (field) => {
+    const vals = perUser.map((u) => u[field]).filter((v) => v != null);
+    return vals.length ? Number((vals.reduce((a, b) => a + b, 0) / vals.length).toFixed(2)) : null;
+  };
 
   return {
     generatedAt: new Date().toISOString(),
@@ -322,6 +348,10 @@ function evaluate(dataset) {
       hitRate20: avg('hitRate20'),
       recall10: avg('recall10'),
       recall20: avg('recall20'),
+      poolRecall: avg('poolRecall'),
+      heldOutMeanRank: avgNonNull('heldOutMeanRank'),
+      artistHitRate10: avg('artistHitRate10'),
+      langHitRate10: avg('langHitRate10'),
       laterSkippedRate10: avg('skipRate10'),
       laterSkippedRate20: avg('skipRate20'),
       interBuildRepeatRate: avg('repeatRate'),

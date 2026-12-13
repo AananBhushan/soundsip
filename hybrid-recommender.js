@@ -1065,6 +1065,49 @@ function buildTasteClusters(seeds, negativeSeeds = [], maxClusters = 3) {
     .filter((g) => g.centroid);
 }
 
+/**
+ * Re-orders a ranked "Up Next" list so consecutive tracks transition smoothly
+ * in 512-D audio space while preserving overall relevance score.
+ */
+function smoothUpNextSequence(recs, audioVectors, seedId = null) {
+  if (!Array.isArray(recs) || recs.length < 3 || !audioVectors) return recs;
+  const getVec = (id) => getAudioVector(audioVectors, id);
+  const scoredWithVec = recs.filter((r) => r && r.song && getVec(r.song.id));
+  if (scoredWithVec.length < 2) return recs;
+
+  const maxScore = Math.max(1e-6, ...recs.map((r) => Number(r.score) || 0));
+  const remaining = recs.slice();
+  const ordered = [];
+
+  let prevVec = seedId ? getVec(seedId) : null;
+  if (!prevVec) {
+    const first = remaining.shift();
+    ordered.push(first);
+    prevVec = getVec(first.song.id);
+  }
+
+  while (remaining.length) {
+    let bestIdx = 0;
+    let bestVal = -Infinity;
+    for (let i = 0; i < remaining.length; i++) {
+      const cand = remaining[i];
+      const normScore = Math.max(0, (Number(cand.score) || 0) / maxScore);
+      const candVec = getVec(cand.song.id);
+      const sonicSim = (prevVec && candVec) ? Math.max(0, vecArrayDot(prevVec, candVec)) : 0.5;
+      const val = 0.68 * normScore + 0.32 * sonicSim;
+      if (val > bestVal) {
+        bestVal = val;
+        bestIdx = i;
+      }
+    }
+    const [picked] = remaining.splice(bestIdx, 1);
+    ordered.push(picked);
+    const pv = getVec(picked.song.id);
+    if (pv) prevVec = pv;
+  }
+  return ordered;
+}
+
 module.exports = {
   recommend,
   buildMixes,
@@ -1085,5 +1128,6 @@ module.exports = {
   kmeansDetailed,
   buildAudioVector,
   standardizeVectors,
-  buildWhyTag
+  buildWhyTag,
+  smoothUpNextSequence
 };

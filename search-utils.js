@@ -372,21 +372,60 @@ function buildUserTasteProfile(seeds = [], negIds = new Set(), negArtists = new 
   };
 }
 
+const ARTIST_ALIASES = {
+  'ar rehman': 'a.r. rahman',
+  'ar rahman': 'a.r. rahman',
+  'rahman': 'a.r. rahman',
+  'sidhu': 'sidhu moose wala',
+  'moosewala': 'sidhu moose wala',
+  'yo yo': 'yo yo honey singh',
+  'honey singh': 'yo yo honey singh',
+  'diljit': 'diljit dosanjh',
+  'aujla': 'karan aujla',
+  'ap dhillon': 'ap dhillon',
+  'arijit': 'arijit singh',
+  'shreya': 'shreya ghoshal',
+  'sonu': 'sonu nigam',
+  'atif': 'atif aslam',
+  'jubin': 'jubin nautiyal',
+  'b praak': 'b praak',
+  'bpraak': 'b praak',
+  'bintu': 'bintu pabra',
+  'amit saini': 'amit saini rohtakiya'
+};
+
+function resolveArtistAlias(raw) {
+  const norm = normalizeText(raw).replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+  return ARTIST_ALIASES[norm] || null;
+}
+
 const MOOD_EXPANSIONS = {
   sad: 'sad hindi heartbreak songs',
+  udaas: 'sad hindi heartbreak songs',
+  dard: 'sad hindi heartbreak songs',
+  gham: 'sad hindi heartbreak songs',
+  bewafa: 'sad hindi heartbreak songs',
+  yaad: 'sad romantic hindi songs',
   heartbreak: 'sad hindi heartbreak songs',
   chill: 'chill lofi hindi acoustic',
+  sukoon: 'chill lofi hindi acoustic',
+  safar: 'hindi road trip chill songs',
+  barish: 'monsoon romantic hindi songs',
   lofi: 'hindi lofi chill',
   gym: 'workout bollywood pump energetic',
   workout: 'workout bollywood pump energetic',
   romantic: 'romantic hindi love songs',
+  ishq: 'romantic hindi love songs',
+  pyaar: 'romantic hindi love songs',
   love: 'romantic hindi love songs',
   party: 'bollywood party dance hits',
+  nachne: 'bollywood party dance hits',
   dance: 'bollywood party dance hits',
   retro: '90s evergreen hindi retro',
   '90s': '90s evergreen hindi retro',
   devotional: 'bhajan aarti devotional',
   bhajan: 'bhajan aarti devotional',
+  bhakti: 'bhajan aarti devotional',
   sufi: 'sufi soulful hindi'
 };
 
@@ -777,6 +816,7 @@ module.exports = {
   mapSearchPlaylist,
   buildUserTasteProfile,
   expandMoodQuery,
+  resolveArtistAlias,
   correctQuery,
   parseSearchIntent,
   smoothedCtrScore,

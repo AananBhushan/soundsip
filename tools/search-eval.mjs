@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-'use strict';
+import 'dotenv/config';
 /*
   SoundSip — Fixed 100-Query Search Evaluation Suite (Track 3)
 
@@ -32,6 +32,30 @@ const getOpt = (f) => {
   return i >= 0 ? args[i + 1] : null;
 };
 
+async function fetchSupabase(url, options) {
+  const maxAttempts = 3;
+  let lastError;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      return await fetch(url, {
+        ...options,
+        signal: AbortSignal.timeout(30_000)
+      });
+    } catch (error) {
+      lastError = error;
+      if (attempt < maxAttempts) {
+        await new Promise((resolve) => setTimeout(resolve, attempt * 1000));
+      }
+    }
+  }
+
+  throw new Error(
+    `Could not connect to Supabase after ${maxAttempts} attempts. Check your internet connection, DNS/firewall settings, and SUPABASE_URL.`,
+    { cause: lastError }
+  );
+}
+
 function loadEnv(envPath) {
   if (!existsSync(envPath)) return {};
   return Object.fromEntries(
@@ -53,7 +77,7 @@ async function loadCatalogFromSupabase() {
 
   const out = [];
   for (let offset = 0; offset < 6000; offset += 1000) {
-    const res = await fetch(
+    const res = await fetchSupabase(
       `${baseUrl}/rest/v1/jiosaavn_catalog_cache?select=song_id,title,artist,album,language,genre,year,play_count,canonical_key,payload&file_url=not.is.null&order=play_count.desc.nullslast&limit=1000&offset=${offset}`,
       { headers: { apikey: apiKey, Authorization: `Bearer ${apiKey}` } }
     );
@@ -314,7 +338,64 @@ if (hasFlag('--save-baseline') || !existsSync(baselinePath)) {
     for (const k of ['intentAccuracy', 'successAt5', 'mrrAt10']) {
       cmp[k] = { prev: prev[k], current: track3.summary[k], delta: Number((track3.summary[k] - prev[k]).toFixed(4)) };
     }
-    console.log('Comparison vs saved Track 3 baseline:');
+    console.log('\nComparison vs saved baseline:');
     console.table(cmp);
+  }
+}
+
+if (hasFlag('--real')) {
+  const sbUrl = process.env.SUPABASE_URL || '';
+  const sbKey = process.env.SUPABASE_SERVICE_KEY || '';
+  if (!sbUrl || !sbKey) {
+    console.error('\n--real requires SUPABASE_URL and SUPABASE_SERVICE_KEY in .env');
+  } else {
+    console.log('\n=== Real search_events Latency & Zero-Result Eval ===');
+    const evRes = await fetch(
+      `${sbUrl}/rest/v1/search_events?select=query,normalized_query,song_id,event_type&order=created_at.desc&limit=1000`,
+      { headers: { apikey: sbKey, Authorization: `Bearer ${sbKey}` } }
+    );
+    const evRows = evRes.ok ? await evRes.json() : [];
+    const seenQ = new Map();
+    for (const r of Array.isArray(evRows) ? evRows : []) {
+      const q = String(r.query || '').trim();
+      if (q.length < 2) continue;
+      if (!seenQ.has(q)) seenQ.set(q, new Set());
+      if ((r.event_type === 'clicked' || r.event_type === 'completed') && r.song_id) {
+        seenQ.get(q).add(String(r.song_id));
+      }
+      if (seenQ.size >= 120) break;
+    }
+    const realQueries = [...seenQ.entries()];
+    const latencies = [];
+    let zeroResults = 0;
+    let clickChecks = 0;
+    let clickHits5 = 0;
+    for (const [q, clickedIds] of realQueries) {
+      const t0 = performance.now();
+      const rpcRes = await fetch(`${sbUrl}/rest/v1/rpc/search_jiosaavn_cache`, {
+        method: 'POST',
+        headers: { apikey: sbKey, Authorization: `Bearer ${sbKey}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ q, match_count: 20 })
+      });
+      const dt = performance.now() - t0;
+      latencies.push(dt);
+      const rows = rpcRes.ok ? await rpcRes.json() : [];
+      if (!Array.isArray(rows) || rows.length === 0) zeroResults += 1;
+      if (clickedIds.size > 0 && Array.isArray(rows)) {
+        clickChecks += 1;
+        const top5Ids = new Set(rows.slice(0, 5).map((r) => String(r.song_id)));
+        if ([...clickedIds].some((id) => top5Ids.has(id))) clickHits5 += 1;
+      }
+    }
+    latencies.sort((a, b) => a - b);
+    const pct = (p) => latencies.length ? Number(latencies[Math.min(latencies.length - 1, Math.floor(latencies.length * p))].toFixed(1)) : 0;
+    console.table({
+      realQueries: realQueries.length,
+      p50Ms: pct(0.5),
+      p95Ms: pct(0.95),
+      zeroResultRate: realQueries.length ? Number((zeroResults / realQueries.length).toFixed(4)) : 0,
+      clickedQueriesEvaluated: clickChecks,
+      realSuccessAt5: clickChecks ? Number((clickHits5 / clickChecks).toFixed(4)) : null
+    });
   }
 }

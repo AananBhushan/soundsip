@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert');
-const { parseSearchIntent, smoothedCtrScore, rankSearchSongs, pickTopResult } = require('../search-utils');
+const { parseSearchIntent, smoothedCtrScore, rankSearchSongs, pickTopResult, expandMoodQuery, resolveArtistAlias } = require('../search-utils');
 
 test('parseSearchIntent detects artist, album, language, and year queries accurately', () => {
   const i1 = parseSearchIntent('songs by Arijit Singh');
@@ -59,4 +59,17 @@ test('rankSearchSongs & pickTopResult prioritize DB artist songs when intent is 
 
   const top = pickTopResult('songs by Arijit Singh', ranked, [{ type: 'artist', id: 'art1', title: 'Arijit Singh', subtitle: 'Artist' }], [], [], intent);
   assert.strictEqual(top.type, 'artist');
+});
+
+test('resolveArtistAlias and Hinglish expandMoodQuery normalize common Indian queries', () => {
+  assert.strictEqual(resolveArtistAlias('ar rehman'), 'a.r. rahman');
+  assert.strictEqual(resolveArtistAlias('Sidhu'), 'sidhu moose wala');
+  assert.strictEqual(resolveArtistAlias('unknown random song'), null);
+
+  const sad = expandMoodQuery('udaas');
+  assert.strictEqual(sad.isMood, true);
+  assert.ok(sad.expanded.includes('sad'));
+
+  const chill = expandMoodQuery('sukoon');
+  assert.strictEqual(chill.isMood, true);
 });

@@ -53,6 +53,7 @@ const {
   mapSearchPlaylist,
   buildUserTasteProfile,
   expandMoodQuery,
+  resolveArtistAlias,
   correctQuery,
   parseSearchIntent,
   smoothedCtrScore,
@@ -492,9 +493,41 @@ class TtlLruCache {
 
 const recCache = new TtlLruCache(250);
 const impressionStore = new ImpressionStore(); // what each user has already been shown on Home
-const suggestCache = new TtlLruCache(80);
-const jioSearchCache = new TtlLruCache(120);
+const suggestCache = new TtlLruCache(400);
+const jioSearchCache = new TtlLruCache(400);
 const JIO_SEARCH_CACHE_TTL_MS = 3 * 60 * 1000;
+const HOT_SUGGEST_TTL_MS = 30 * 60 * 1000;
+const hotSuggestCache = { at: 0, inFlight: null, songs: [] };
+
+async function getHotSuggestSongs() {
+  if (hotSuggestCache.songs.length && Date.now() - hotSuggestCache.at < HOT_SUGGEST_TTL_MS) {
+    return hotSuggestCache.songs;
+  }
+  if (hotSuggestCache.inFlight) return hotSuggestCache.inFlight;
+  if (!SUPABASE_URL || !SUPABASE_SERVICE_KEY) return [];
+  hotSuggestCache.inFlight = (async () => {
+    try {
+      const rows = await supabaseGet(
+        'jiosaavn_catalog_cache?select=payload&is_canonical=neq.false&file_url=not.is.null&order=play_count.desc.nullslast&limit=1000'
+      );
+      const out = [];
+      for (const r of Array.isArray(rows) ? rows : []) {
+        const p = r && r.payload;
+        if (p && p.id && p.file) out.push(toClientHybridSong(p));
+      }
+      if (out.length) {
+        hotSuggestCache.songs = out;
+        hotSuggestCache.at = Date.now();
+      }
+      return out;
+    } catch (_) {
+      return hotSuggestCache.songs;
+    } finally {
+      hotSuggestCache.inFlight = null;
+    }
+  })();
+  return hotSuggestCache.inFlight;
+}
 const searchCtrMap = new Map(); // legacy normalizedQuery -> Map<entityId, clicks>
 const SEARCH_CTR_TTL_MS = 5 * 60 * 1000;
 const searchCtrCache = { at: 0, inFlight: null, byQuery: new Map(), bySong: new Map() };
@@ -585,6 +618,55 @@ function recordSearchEvents(rows) {
   supabasePost('search_events', clean).catch((err) => {
     if (isMissingDbObject(err)) searchEventsTableAvailable = false;
   });
+}
+
+// Phase 0 gate: keep audio embeddings at 0 weight until orphan cleanup + hand-check passes.
+const AUDIO_RECS_ENABLED = process.env.AUDIO_RECS_ENABLED === '1';
+const REC_MODEL_VERSION = process.env.REC_MODEL_VERSION || (AUDIO_RECS_ENABLED ? 'hybrid-v4-audio' : 'hybrid-v4-meta');
+let recImpressionsTableAvailable = true;
+
+function recordRecImpressions(uid, rails, modelVersion = REC_MODEL_VERSION) {
+  const verifiedUid = uuidOrNull(uid);
+  if (!verifiedUid || !recImpressionsTableAvailable || !SUPABASE_URL || !SUPABASE_SERVICE_KEY) return;
+  if (!Array.isArray(rails) || !rails.length) return;
+  const rows = [];
+  for (const rail of rails) {
+    if (!rail || !rail.id || !Array.isArray(rail.items)) continue;
+    rail.items.forEach((item, position) => {
+      if (!item || item.id == null) return;
+      rows.push({
+        user_id: verifiedUid,
+        song_id: String(item.id),
+        rail: String(rail.id).slice(0, 64),
+        position,
+        model_version: String(modelVersion).slice(0, 48)
+      });
+    });
+  }
+  if (!rows.length) return;
+  supabasePost('rec_impressions', rows.slice(0, 120)).catch((err) => {
+    if (isMissingDbObject(err)) recImpressionsTableAvailable = false;
+  });
+}
+
+const hydratedImpressionUsers = new Set();
+async function hydrateUserImpressions(uid) {
+  const verifiedUid = uuidOrNull(uid);
+  if (!verifiedUid || hydratedImpressionUsers.has(verifiedUid)) return;
+  hydratedImpressionUsers.add(verifiedUid);
+  if (!recImpressionsTableAvailable || !SUPABASE_URL || !SUPABASE_SERVICE_KEY) return;
+  try {
+    const since = new Date(Date.now() - 24 * 3600000).toISOString();
+    const rows = await supabaseGet(
+      `rec_impressions?select=song_id,created_at&user_id=eq.${encodeURIComponent(verifiedUid)}` +
+      `&created_at=gte.${encodeURIComponent(since)}&order=created_at.desc&limit=120`
+    );
+    if (!Array.isArray(rows) || !rows.length) return;
+    const ids = rows.map((r) => r && r.song_id).filter(Boolean);
+    if (ids.length) impressionStore.record(verifiedUid, ids, Date.now());
+  } catch (err) {
+    if (isMissingDbObject(err)) recImpressionsTableAvailable = false;
+  }
 }
 
 const BROWSE_CATEGORIES = ['Hindi', 'English', 'Punjabi', 'Pop', 'Romantic', 'Party', 'Retro', 'Tamil'];
@@ -1265,8 +1347,8 @@ async function fetchAudioVectorsMap(songIds = []) {
   return result;
 }
 
-async function fetchAudioCandidates(seeds, excludeIds = [], matchCount = 60, negativeSeeds = []) {
-  if (!audioVectorAvailable || !SUPABASE_AUDIO_URL || !SUPABASE_AUDIO_KEY || !SUPABASE_URL || !SUPABASE_SERVICE_KEY) return [];
+async function fetchAudioCandidates(seeds, excludeIds = [], matchCount = 60, negativeSeeds = [], opts = {}) {
+  if (!audioVectorAvailable || !SUPABASE_URL || !SUPABASE_AUDIO_URL || !SUPABASE_AUDIO_KEY || !SUPABASE_SERVICE_KEY) return [];
   if (!Array.isArray(seeds) || !seeds.length) return [];
   const posSeeds = [];
   const seenSeedIds = new Set();
@@ -1293,11 +1375,27 @@ async function fetchAudioCandidates(seeds, excludeIds = [], matchCount = 60, neg
 
     // Over-fetch from audio embeddings (71k) before filtering to canonical catalog rows (45k)
     const rpcMatchCount = Math.min(Math.max(matchCount * 2, 80), 120);
-    const matches = await supabaseRpc('match_jiosaavn_audio', {
+    const exList = (excludeIds || []).slice(0, 150).map(String);
+    const rpcArgs = {
       query_embedding: toVectorLiteral(Array.from(centroid)),
       match_count: rpcMatchCount,
-      exclude_ids: (excludeIds || []).slice(0, 150).map(String)
-    }, { baseUrl: SUPABASE_AUDIO_URL, apiKey: SUPABASE_AUDIO_KEY });
+      exclude_ids: exList
+    };
+    if (opts && opts.filterLanguage) {
+      rpcArgs.filter_language = String(opts.filterLanguage);
+      rpcArgs.canonical_only = true;
+    }
+    let matches;
+    try {
+      matches = await supabaseRpc('match_jiosaavn_audio', rpcArgs, { baseUrl: SUPABASE_AUDIO_URL, apiKey: SUPABASE_AUDIO_KEY });
+    } catch (_) {
+      // Fallback to 3-arg RPC if 006_audio_reconcile.sql has not been applied yet
+      matches = await supabaseRpc('match_jiosaavn_audio', {
+        query_embedding: rpcArgs.query_embedding,
+        match_count: rpcMatchCount,
+        exclude_ids: exList
+      }, { baseUrl: SUPABASE_AUDIO_URL, apiKey: SUPABASE_AUDIO_KEY });
+    }
     const matchedIds = (Array.isArray(matches) ? matches : [])
       .map((m) => m && String(m.song_id || ''))
       .filter(Boolean);
@@ -1647,10 +1745,11 @@ app.post('/api/push/join', async (req, res) => {
 app.post('/api/device-tokens', async (req, res) => {
   try {
     if (!requireSupabase(res)) return;
-    const actor = await resolveActor(req, req.body || {});
+    const actor = await requireAuthedActor(req, res);
+    if (!actor) return;
     const { token } = req.body || {};
-    if (!actor || !token || typeof token !== 'string') {
-      return res.status(400).json({ error: 'user_id and token are required.' });
+    if (!token || typeof token !== 'string') {
+      return res.status(400).json({ error: 'token is required.' });
     }
     const existing = await supabaseGet(
       `device_tokens?select=id&user_id=eq.${encodeURIComponent(actor)}&token=eq.${encodeURIComponent(token)}&limit=1`
@@ -1856,11 +1955,21 @@ app.get('/api/search/suggest', async (req, res) => {
     if (cached) return res.json(cached);
 
     const norm = normalizeText(raw);
+    const hotSongs = await getHotSuggestSongs().catch(() => []);
+    const hotScored = hotSongs
+      .map((s) => ({ s, score: scoreSearchRow(s, norm) }))
+      .filter((x) => x.score > 2.2)
+      .sort((a, b) => b.score - a.score || (Number(b.s.playCount) || 0) - (Number(a.s.playCount) || 0))
+      .slice(0, 8)
+      .map((x) => x.s);
+
+    // Avoid scanning the 45k catalog RPC on 1-2 char prefixes when hot top-1000 already matches
+    const needRemote = raw.length >= 3 || hotScored.length < 3;
     const [catalog, jioAll, jioSongsRaw, localSongs] = await Promise.all([
       loadCatalog().catch(() => []),
-      jiosaavnSearchAll(raw).catch(() => null),
-      jiosaavnSearchSongs(raw, 6).catch(() => []),
-      searchLocalCatalog(raw, 8)
+      needRemote ? jiosaavnSearchAll(raw).catch(() => null) : Promise.resolve(null),
+      needRemote ? jiosaavnSearchSongs(raw, 6).catch(() => []) : Promise.resolve([]),
+      needRemote && raw.length >= 3 ? searchLocalCatalog(raw, 8) : Promise.resolve([])
     ]);
 
     const libScored = (catalog || [])
@@ -1873,7 +1982,7 @@ app.get('/api/search/suggest', async (req, res) => {
     const jioSongs = Array.isArray(jioSongsRaw)
       ? jioSongsRaw.map(jiosaavnToSong).filter((s) => s.file).map(toClientHybridSong)
       : [];
-    const songs = rankSearchSongs([...jioSongs, ...localSongs, ...libScored], raw, null, 8);
+    const songs = rankSearchSongs([...hotScored, ...jioSongs, ...localSongs, ...libScored], raw, null, 8);
 
     const artistItems = (jioAll && jioAll.artists && Array.isArray(jioAll.artists.results))
       ? jioAll.artists.results.map(mapSearchArtist).filter(Boolean).slice(0, 4)
@@ -2048,8 +2157,13 @@ app.get('/api/search/all', async (req, res) => {
     }
 
     const initialIntent = parseSearchIntent(query);
+    const aliasArtist = resolveArtistAlias(query);
+    if (aliasArtist && initialIntent.intent !== 'artist') {
+      initialIntent.intent = 'artist';
+      initialIntent.artistTarget = aliasArtist;
+    }
     const normKey = initialIntent.normalizedQuery || normalizeText(query);
-    const lookupQuery = initialIntent.searchTerms || query;
+    const lookupQuery = aliasArtist || initialIntent.searchTerms || query;
     const [catalog, signals, localSongs, dbIntentSongs, ctrData] = await Promise.all([
       loadCatalog().catch(() => []),
       uid ? hydrateUserSignals(uid).catch(() => null) : Promise.resolve(null),
@@ -2381,7 +2495,11 @@ app.post('/api/events/search', async (req, res) => {
       map.set(clickedId, (map.get(clickedId) || 0) + rankWeight);
     }
 
-    const user_id = await resolveActor(req, body);
+    const authed = await getAuthedUser(req);
+    const user_id = authed && authed.id ? authed.id : null;
+    if (!user_id) {
+      return res.json({ ok: true, ignored: 'guest' });
+    }
     if (clickedId) {
       recordSearchEvents([{
         search_id: body.search_id,
@@ -2398,7 +2516,7 @@ app.post('/api/events/search', async (req, res) => {
         await supabasePost('search_history', { user_id, query: rawQuery });
       } catch (err) { /* best effort */ }
     }
-    if (user_id) recCache.delete('recs:' + user_id);
+    recCache.delete('recs:' + user_id);
     res.json({ ok: true });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -2412,8 +2530,8 @@ app.post('/api/events/search', async (req, res) => {
 app.delete('/api/events/search', async (req, res) => {
   try {
     if (!requireSupabase(res)) return;
-    const actor = await resolveActor(req, req.body || { user_id: req.query.uid });
-    if (!actor) return res.status(400).json({ error: 'user_id is required' });
+    const actor = await requireAuthedActor(req, res);
+    if (!actor) return;
     const q = String(req.query.query || (req.body && req.body.query) || '').trim();
     let filter = `search_history?user_id=eq.${encodeURIComponent(actor)}`;
     if (q) filter += `&query=eq.${encodeURIComponent(q)}`;
@@ -2439,11 +2557,15 @@ const LISTEN_ENDINGS = ['complete', 'skip', 'next', 'stop', 'abandon', 'error'];
 app.post('/api/events/listen-end', async (req, res) => {
   try {
     const body = req.body || {};
-    const actor = await resolveActor(req, body);
+    const authed = await getAuthedUser(req);
+    const actor = authed && authed.id ? authed.id : null;
+    if (!actor) {
+      return res.json({ ok: true, updated: false, ignored: 'guest' });
+    }
     const songId = body.song_id != null ? String(body.song_id).trim() : '';
     const endedBy = String(body.ended_by || '').toLowerCase();
-    if (!actor || !songId || !LISTEN_ENDINGS.includes(endedBy)) {
-      return res.status(400).json({ error: 'user_id, song_id and ended_by (' + LISTEN_ENDINGS.join('|') + ') are required' });
+    if (!songId || !LISTEN_ENDINGS.includes(endedBy)) {
+      return res.status(400).json({ error: 'song_id and ended_by (' + LISTEN_ENDINGS.join('|') + ') are required' });
     }
     const durationMs = Math.min(6 * 3600000, Math.max(0, Math.round(Number(body.duration_ms) || 0)));
     let listenedMs = Math.min(6 * 3600000, Math.max(0, Math.round(Number(body.listened_ms) || 0)));
@@ -2505,7 +2627,11 @@ app.post('/api/events/listen-end', async (req, res) => {
 app.post('/api/events/play', async (req, res) => {
   try {
     const body = req.body || {};
-    const actor = await resolveActor(req, body);
+    const authed = await getAuthedUser(req);
+    const actor = authed && authed.id ? authed.id : null;
+    if (!actor) {
+      return res.json({ ok: true, ignored: 'guest' });
+    }
     const songId = body.song_id != null ? String(body.song_id).trim() : '';
     const eventType = String(body.event_type || body.event || 'play').toLowerCase();
     const songType = String(body.song_type || (isJioSaavnId(songId) ? 'jiosaavn' : 'library'));
@@ -2513,8 +2639,8 @@ app.post('/api/events/play', async (req, res) => {
     let listenedMs = Math.min(6 * 3600000, Math.max(0, Math.round(Number(body.listened_ms) || 0)));
     if (durationMs > 0) listenedMs = Math.min(listenedMs, Math.round(durationMs * 1.1)); // seek/loop glitches
     const validEvents = ['play', 'complete', 'skip', 'dislike', 'queue', 'repeat', 'download'];
-    if (!actor || !songId || !validEvents.includes(eventType)) {
-      return res.status(400).json({ error: 'user_id, song_id, and valid event_type are required' });
+    if (!songId || !validEvents.includes(eventType)) {
+      return res.status(400).json({ error: 'song_id and valid event_type are required' });
     }
 
     const state = getOrCreateSessionSignals(actor);
@@ -2926,10 +3052,13 @@ app.get('/api/jiosaavn/home', async (req, res) => {
     const rails = [];
 
     // ---------- Gather hydrated seeds + session skips + collaborative weights ----------
-    const [catalog, signals] = await Promise.all([
+    const [catalog, signals, followedRows] = await Promise.all([
       loadCatalog().catch(() => []),
-      uid ? hydrateUserSignals(uid).catch(() => null) : Promise.resolve(null)
+      uid ? hydrateUserSignals(uid).catch(() => null) : Promise.resolve(null),
+      uid ? supabaseGet(`followed_artists?select=artist_name,artist_id&user_id=eq.${encodeURIComponent(uid)}&order=created_at.desc&limit=12`).catch(() => []) : Promise.resolve([]),
+      uid ? hydrateUserImpressions(uid).catch(() => {}) : Promise.resolve()
     ]);
+    const followedArtists = Array.isArray(followedRows) ? followedRows : [];
     const allSeeds = (signals && signals.allSeeds) ? signals.allSeeds : [];
     const negativeSeeds = (signals && signals.negativeSeeds) ? signals.negativeSeeds : [];
     const recentPlayedIds = (signals && signals.recentPlayedIds) ? signals.recentPlayedIds : [];
@@ -2953,6 +3082,11 @@ app.get('/api/jiosaavn/home', async (req, res) => {
       if (genre && genreQuery[genre]) dynamicQueries.push(genreQuery[genre]);
       const primaryArt = String(sd.artist || '').split(',')[0].trim();
       if (primaryArt && dynamicQueries.length < 6) dynamicQueries.push(primaryArt);
+    }
+    for (const fa of followedArtists) {
+      if (fa && fa.artist_name && dynamicQueries.length < 8) {
+        dynamicQueries.push(String(fa.artist_name).trim());
+      }
     }
     const personalQuerySet = new Set(dynamicQueries);
     const queriesToFetch = [...new Set([...dynamicQueries, ...TRENDING_QUERIES])].slice(0, 14);
@@ -3067,8 +3201,8 @@ app.get('/api/jiosaavn/home', async (req, res) => {
           negativeSeeds,
           collabScores: alsCollabScores,
           collabUsersCount: collabCache.model ? collabCache.model.usersCount : 0,
-          audioVectors: homeAudioVectors,
-          audioWeight: 0.14
+          audioVectors: AUDIO_RECS_ENABLED ? homeAudioVectors : null,
+          audioWeight: AUDIO_RECS_ENABLED ? 0.14 : 0
         });
         if (recs.length) {
           const seedNames = allSeeds.slice(0, 3).map((x) => x.title).filter(Boolean);
@@ -3099,8 +3233,8 @@ app.get('/api/jiosaavn/home', async (req, res) => {
           recentlyPlayedSongs: signals && signals.recentlyPlayedSongs,
           negativeSeeds,
           collabScores: alsCollabScores,
-          audioVectors: homeAudioVectors,
-          audioWeight: 0.14
+          audioVectors: AUDIO_RECS_ENABLED ? homeAudioVectors : null,
+          audioWeight: AUDIO_RECS_ENABLED ? 0.14 : 0
         });
         for (const mix of mixes) {
           rails.push({
@@ -3128,8 +3262,8 @@ app.get('/api/jiosaavn/home', async (req, res) => {
           negativeSeeds,
           collabScores: alsCollabScores,
           collabUsersCount: collabCache.model ? collabCache.model.usersCount : 0,
-          audioVectors: homeAudioVectors,
-          audioWeight: 0.16,
+          audioVectors: AUDIO_RECS_ENABLED ? homeAudioVectors : null,
+          audioWeight: AUDIO_RECS_ENABLED ? 0.16 : 0,
           diversity: 0.72
         });
         if (anchorRecs.length >= 4) {
@@ -3225,6 +3359,7 @@ app.get('/api/jiosaavn/home', async (req, res) => {
     });
     const payload = { rails: composedRails.length ? composedRails : rankedRails };
     recCache.set(cacheKey, payload);
+    recordRecImpressions(uid, payload.rails, REC_MODEL_VERSION);
     res.set('x-recs-ms', String(Date.now() - started));
     res.json(payload);
   } catch (err) {
@@ -3379,8 +3514,8 @@ app.get('/api/jiosaavn/radio', async (req, res) => {
         negativeSeeds: immediateSkippedSongs,
         collabScores,
         collabUsersCount: collabCache.model ? collabCache.model.usersCount : 0,
-        audioVectors: radioAudioVectors,
-        audioWeight: 0.14,
+        audioVectors: AUDIO_RECS_ENABLED ? radioAudioVectors : null,
+        audioWeight: AUDIO_RECS_ENABLED ? 0.14 : 0,
         diversity: 0.74
       });
       // Inject ~15% song-level exploration (2-3 fresh discovery tracks outside main top cluster)
@@ -3402,7 +3537,10 @@ app.get('/api/jiosaavn/radio', async (req, res) => {
         const insertAt = Math.min(merged.length, 3 + i * 5);
         merged.splice(insertAt, 0, ep);
       });
-      items = merged.slice(0, limit).map((r) => ({
+      const smoothed = AUDIO_RECS_ENABLED && radioAudioVectors
+        ? hybridRec.smoothUpNextSequence(merged.slice(0, limit), radioAudioVectors, songId)
+        : merged.slice(0, limit);
+      items = smoothed.map((r) => ({
         ...toClientHybridSong(r.song),
         match: Math.min(100, Math.round(r.score * 100)),
         why: r.why

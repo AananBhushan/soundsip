@@ -120,3 +120,21 @@ test('MMR diversity uses blended sonic redundancy to avoid monotonous back-to-ba
   // Because diversity penalizes cClone's identical sonic vector, cFresh should outrank cClone at pos 1
   assert.strictEqual(recs[1].song.id, 'cFresh');
 });
+
+test('smoothUpNextSequence transitions smoothly in audio space without losing top relevance', () => {
+  const audioVectors = new Map([
+    ['seed', unitVec(16, [[0, 1]])],
+    ['near1', unitVec(16, [[0, 0.98], [1, 0.2]])],
+    ['far', unitVec(16, [[5, 1]])],
+    ['near2', unitVec(16, [[0, 0.95], [1, 0.3]])]
+  ]);
+  const recs = [
+    { song: { id: 'far' }, score: 0.90 },
+    { song: { id: 'near1' }, score: 0.89 },
+    { song: { id: 'near2' }, score: 0.85 }
+  ];
+  const smoothed = hybridRec.smoothUpNextSequence(recs, audioVectors, 'seed');
+  assert.strictEqual(smoothed[0].song.id, 'near1');
+  assert.strictEqual(smoothed[1].song.id, 'near2');
+  assert.strictEqual(smoothed[2].song.id, 'far');
+});
