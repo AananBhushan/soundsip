@@ -661,7 +661,10 @@ function smoothedCtrScore(songId, ctrData) {
 // Score & deduplicate search songs combining lexical match, query intent alignment,
 // popularity, user taste affinity, smoothed CTR, and skipped-song demotion.
 function rankSearchSongs(songs, query, tasteProfile = null, limit = 30, ctrData = null, intentInfo = null) {
-  const effectiveQuery = (intentInfo && intentInfo.searchTerms) || query;
+  const rawEffective = (intentInfo && intentInfo.searchTerms) || query;
+  const effectiveQuery = (intentInfo && intentInfo.intent === 'language')
+    ? rawEffective.replace(/\b(songs?|music|tracks?|hits?|gaane|gana)\b/gi, ' ').replace(/\s+/g, ' ').trim()
+    : rawEffective;
   const normQ = normalizeText(effectiveQuery);
   const seenKeys = new Set();
   const scored = [];
@@ -725,8 +728,8 @@ function rankSearchSongs(songs, query, tasteProfile = null, limit = 30, ctrData 
       }
       if (intentInfo.languages && intentInfo.languages.length) {
         const sLang = normalizeText(song.language || '');
-        if (sLang && intentInfo.languages.includes(sLang)) intentBoost += 2.2;
-        else if (sLang && intentInfo.intent === 'language') intentBoost -= 1.2;
+        if (sLang && intentInfo.languages.includes(sLang)) intentBoost += 4.5;
+        else if (sLang && intentInfo.intent === 'language') intentBoost -= 4.0;
       }
       if (intentInfo.yearMin != null) {
         const sy = parseInt(song.year, 10);
@@ -741,11 +744,20 @@ function rankSearchSongs(songs, query, tasteProfile = null, limit = 30, ctrData 
     const ctrBoost = smoothedCtrScore(song.id, ctrData);
 
     const total = lexical * 1.4 + intentBoost + pop + rankPrior + tasteBoost + ctrBoost - skipPenalty;
-    scored.push({ song, total });
+    scored.push({ song, total, hasArtistMatch: intentInfo && intentInfo.artistTarget ? intentBoost > 0 : true, langMatch: intentInfo && intentInfo.intent === 'language' && intentInfo.languages && intentInfo.languages.length ? intentInfo.languages.includes(normalizeText(song.language || '')) : true });
   }
 
-  scored.sort((a, b) => b.total - a.total);
-  return scored.slice(0, limit).map((x) => x.song);
+  let finalScored = scored;
+  if (intentInfo && intentInfo.intent === 'language' && intentInfo.languages && intentInfo.languages.length) {
+    const langOnly = scored.filter((x) => x.langMatch);
+    if (langOnly.length >= 3) finalScored = langOnly;
+  } else if (intentInfo && intentInfo.intent === 'artist' && intentInfo.artistTarget) {
+    const artistOnly = scored.filter((x) => x.hasArtistMatch);
+    if (artistOnly.length >= 3) finalScored = artistOnly;
+  }
+
+  finalScored.sort((a, b) => b.total - a.total);
+  return finalScored.slice(0, limit).map((x) => x.song);
 }
 
 // Choose a single Spotify-style "Top Result" across songs, artists, albums, playlists.
@@ -755,7 +767,7 @@ function pickTopResult(query, songs = [], artists = [], albums = [], playlists =
   const candidates = [];
 
   const topArtist = artists[0];
-  if (topArtist) {
+  if (topArtist && !(intentInfo && intentInfo.intent === 'language')) {
     const intentBonus = intentInfo && intentInfo.intent === 'artist' ? 4.0 : 0;
     const matchKey = (intentInfo && intentInfo.artistTarget) || normQ;
     const s = scoreSearchRow({ title: topArtist.title }, matchKey) +

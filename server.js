@@ -2178,9 +2178,10 @@ app.get('/api/search/all', async (req, res) => {
     if (!cachedUpstream) {
       const { expanded, isMood } = expandMoodQuery(query);
       const effectiveQuery = isMood ? expanded : (initialIntent.intent === 'language' || initialIntent.intent === 'year' ? query : lookupQuery);
-      let [jioAll, jioSongsRaw] = await Promise.all([
+      let [jioAll, jioSongsRaw, jioArtistsRaw] = await Promise.all([
         jiosaavnSearchAll(effectiveQuery).catch(() => null),
-        jiosaavnSearchSongs(effectiveQuery, Math.min(limit, 24)).catch(() => [])
+        jiosaavnSearchSongs(effectiveQuery, Math.min(limit, 24)).catch(() => []),
+        jiosaavnSearchArtists(effectiveQuery, 8).catch(() => [])
       ]);
 
       let didYouMean = null;
@@ -2192,18 +2193,19 @@ app.get('/api/search/all', async (req, res) => {
         const { corrected, changed } = correctQuery(query, vocab);
         if (changed && corrected) {
           didYouMean = corrected;
-          [jioAll, jioSongsRaw] = await Promise.all([
+          [jioAll, jioSongsRaw, jioArtistsRaw] = await Promise.all([
             jiosaavnSearchAll(corrected).catch(() => null),
-            jiosaavnSearchSongs(corrected, Math.min(limit, 24)).catch(() => [])
+            jiosaavnSearchSongs(corrected, Math.min(limit, 24)).catch(() => []),
+            jiosaavnSearchArtists(corrected, 8).catch(() => [])
           ]);
         }
       }
 
-      cachedUpstream = { jioAll, jioSongsRaw, didYouMean };
+      cachedUpstream = { jioAll, jioSongsRaw, jioArtistsRaw, didYouMean };
       jioSearchCache.set('all:' + normKey, cachedUpstream, JIO_SEARCH_CACHE_TTL_MS);
     }
 
-    const { jioAll, jioSongsRaw, didYouMean } = cachedUpstream;
+    const { jioAll, jioSongsRaw, jioArtistsRaw, didYouMean } = cachedUpstream;
     const rankQuery = didYouMean || query;
 
     const libMatches = (catalog || [])
@@ -2224,9 +2226,35 @@ app.get('/api/search/all', async (req, res) => {
         }).filter((s) => s.file).map(toClientHybridSong)
       : [];
 
-    const artists = (jioAll && jioAll.artists && Array.isArray(jioAll.artists.results))
-      ? jioAll.artists.results.map(mapSearchArtist).filter(Boolean).slice(0, 10)
+    const dedicatedArtists = Array.isArray(jioArtistsRaw)
+      ? jioArtistsRaw.map(mapSearchArtist).filter(Boolean)
       : [];
+    const globalArtists = (jioAll && jioAll.artists && Array.isArray(jioAll.artists.results))
+      ? jioAll.artists.results.map(mapSearchArtist).filter(Boolean)
+      : [];
+    const seenArtistKeys = new Set();
+    const artists = [...dedicatedArtists, ...globalArtists]
+      .filter((a) => {
+        const key = normalizeText(a.title) || String(a.id);
+        if (!key || seenArtistKeys.has(key) || seenArtistKeys.has('id:' + a.id)) return false;
+        seenArtistKeys.add(key);
+        seenArtistKeys.add('id:' + a.id);
+        return true;
+      })
+      .map((a, idx) => {
+        const t = normalizeText(a.title);
+        const q = normalizeText(lookupQuery);
+        let score = Math.max(0, 1.0 - idx * 0.05);
+        if (t === q) score += 8.0;
+        else if (t.startsWith(q) || q.startsWith(t)) score += 4.0;
+        else if (t.includes(q)) score += 2.0;
+        if (a.cover) score += 2.5;
+        if (/[&|,]/.test(a.title)) score -= 3.0;
+        return { a, score };
+      })
+      .sort((x, y) => y.score - x.score)
+      .map((x) => x.a)
+      .slice(0, 10);
     const albums = (jioAll && jioAll.albums && Array.isArray(jioAll.albums.results))
       ? jioAll.albums.results.map(mapSearchAlbum).filter(Boolean).slice(0, 10)
       : [];
@@ -2824,6 +2852,11 @@ async function jiosaavnSearchAll(query) {
 async function jiosaavnSearchSongs(query, limit) {
   const body = await jiosaavnRequest('/api/search/songs?query=' + encodeURIComponent(query) + '&limit=' + (limit || 10));
   return (body.data && Array.isArray(body.data.results)) ? body.data.results : [];
+}
+
+async function jiosaavnSearchArtists(query, limit = 8) {
+  const body = await jiosaavnRequest('/api/search/artists?query=' + encodeURIComponent(query) + '&limit=' + limit);
+  return (body && body.data && Array.isArray(body.data.results)) ? body.data.results : [];
 }
 
 async function jiosaavnSongSuggestions(songId, limit = 10) {
