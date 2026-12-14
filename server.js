@@ -2183,15 +2183,17 @@ app.get('/api/search/all', async (req, res) => {
       const { expanded, isMood } = expandMoodQuery(query);
       const effectiveQuery = isMood ? expanded : (initialIntent.intent === 'language' || initialIntent.intent === 'year' ? query : lookupQuery);
       const isEnglishQuery = initialIntent.intent === 'language' && initialIntent.languages && initialIntent.languages.includes('english');
-      let [jioAll, jioSongsRaw, jioArtistsRaw, extraEng1, extraEng2] = await Promise.all([
+      let [jioAll, jioSongsRaw, jioArtistsRaw, eng1, eng2, eng3, eng4] = await Promise.all([
         jiosaavnSearchAll(effectiveQuery).catch(() => null),
         jiosaavnSearchSongs(effectiveQuery, Math.min(limit, 24)).catch(() => []),
         jiosaavnSearchArtists(effectiveQuery, 8).catch(() => []),
-        isEnglishQuery ? jiosaavnSearchSongs('english pop hits', 18).catch(() => []) : Promise.resolve([]),
-        isEnglishQuery ? jiosaavnSearchSongs('billboard top hits', 16).catch(() => []) : Promise.resolve([])
+        isEnglishQuery ? jiosaavnSearchSongs('the weeknd', 10).catch(() => []) : Promise.resolve([]),
+        isEnglishQuery ? jiosaavnSearchSongs('taylor swift', 10).catch(() => []) : Promise.resolve([]),
+        isEnglishQuery ? jiosaavnSearchSongs('dua lipa', 10).catch(() => []) : Promise.resolve([]),
+        isEnglishQuery ? jiosaavnSearchSongs('justin bieber', 10).catch(() => []) : Promise.resolve([])
       ]);
       if (isEnglishQuery) {
-        jioSongsRaw = [...(extraEng1 || []), ...(extraEng2 || []), ...(jioSongsRaw || [])];
+        jioSongsRaw = [...(eng1 || []), ...(eng2 || []), ...(eng3 || []), ...(eng4 || []), ...(jioSongsRaw || [])];
       }
 
       let didYouMean = null;
@@ -3907,13 +3909,30 @@ app.get('/api/jiosaavn/playlist', async (req, res) => {
     if (!id) return res.status(400).json({ error: 'id is required' });
     const body = await jiosaavnRequest('/api/playlists?id=' + encodeURIComponent(id) + '&limit=40');
     const d = (body && body.data) || {};
-    const songs = (Array.isArray(d.songs) ? d.songs : [])
+    const title = decodeEntities(d.name || d.title || 'Playlist');
+    let songs = (Array.isArray(d.songs) ? d.songs : [])
       .map(jiosaavnToSong)
       .filter((s) => s.file)
       .map(toClientHybridSong);
+    if (songs.length < 3 && title && title !== 'Playlist') {
+      const queries = /\benglish\b/i.test(title)
+        ? ['the weeknd', 'taylor swift', 'dua lipa']
+        : [title];
+      const batches = await Promise.all(queries.map((q) => jiosaavnSearchSongs(q, 12).catch(() => [])));
+      const seenIds = new Set(songs.map((s) => String(s.id)));
+      for (const batch of batches) {
+        for (const raw of batch) {
+          const mapped = jiosaavnToSong(raw);
+          if (mapped && mapped.id && mapped.file && !seenIds.has(String(mapped.id))) {
+            seenIds.add(String(mapped.id));
+            songs.push(toClientHybridSong(mapped));
+          }
+        }
+      }
+    }
     res.json({
       id: String(d.id || id),
-      title: decodeEntities(d.name || d.title || 'Playlist'),
+      title,
       subtitle: decodeEntities(d.description || d.language || 'Playlist'),
       cover: pickBestImage(d.image),
       type: 'playlist',
