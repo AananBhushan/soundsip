@@ -5251,6 +5251,7 @@ app.get('/api/discover/reels', async (req, res) => {
     const recentMem = impressionStore.getRecentIds(uid);
     for (const id of recentMem) seenIds.add(String(id));
 
+    const exploreOffset = Math.floor(Math.random() * 400);
     const [signals, trendingRows, recentRows, exploreRows] = await Promise.all([
       hydrateUserSignals(uid).catch(() => null),
       supabaseGet(
@@ -5260,7 +5261,7 @@ app.get('/api/discover/reels', async (req, res) => {
         'jiosaavn_catalog_cache?select=song_id,canonical_key,payload&is_canonical=eq.true&order=year.desc.nullslast,play_count.desc.nullslast&limit=60'
       ).catch(() => []),
       supabaseGet(
-        'jiosaavn_catalog_cache?select=song_id,canonical_key,payload&is_canonical=eq.true&limit=80'
+        `jiosaavn_catalog_cache?select=song_id,canonical_key,payload&is_canonical=eq.true&limit=80&offset=${exploreOffset}`
       ).catch(() => [])
     ]);
 
@@ -5275,16 +5276,20 @@ app.get('/api/discover/reels', async (req, res) => {
     if (allSeeds.length && workingPool.length) {
       ranked = hybridRec.recommend(allSeeds, workingPool, {
         limit: Math.max(limit * 2, 20),
-        recentlyPlayedIds: seenIds,
+        recentlyPlayedIds: [...seenIds],
         negativeSeeds: (signals && signals.negativeSeeds) || []
       }).map((r) => ({ ...toClientHybridSong(r.song), reason: r.why || 'For you' }));
     }
 
     const picked = [];
     const pickedIds = new Set();
+    const pickedCanonicalKeys = new Set();
     const addCandidate = (song, reason) => {
       if (!song || !song.id || pickedIds.has(String(song.id))) return;
+      const cKey = song.canonicalKey || hybridRec.canonicalKeyOf(song);
+      if (cKey && pickedCanonicalKeys.has(cKey)) return;
       pickedIds.add(String(song.id));
+      if (cKey) pickedCanonicalKeys.add(cKey);
       const dur = Number(song.duration || 0);
       picked.push({
         ...song,
@@ -5299,7 +5304,9 @@ app.get('/api/discover/reels', async (req, res) => {
       addCandidate(s, 'Based on your taste');
     }
 
-    const trendingItems = (trendingRows || []).map((r) => r && r.payload ? toClientHybridSong(r.payload) : null).filter(Boolean);
+    const trendingItems = hybridRec
+      .dedupeByCanonicalKey(parseCatalogPayloads(trendingRows || []))
+      .map(toClientHybridSong);
     for (const s of trendingItems) {
       if (picked.length >= Math.ceil(limit * 0.8)) break;
       if (!seenIds.has(String(s.id))) addCandidate(s, 'Trending now');

@@ -573,15 +573,18 @@ function recommend(seeds, candidates, opts = {}) {
   if (!pool.length) return [];
   // Songs the user already played recently are not recommendations. Hard-exclude them when
   // enough fresh candidates remain; otherwise keep the old soft penalty (novelty score below).
-  if (opts.recentlyPlayedIds && opts.recentlyPlayedIds.length && opts.hardExcludeRecent !== false) {
-    const played = new Set(opts.recentlyPlayedIds.map(String));
+  const recentIdsArr = Array.isArray(opts.recentlyPlayedIds)
+    ? opts.recentlyPlayedIds
+    : [...(opts.recentlyPlayedIds || [])];
+  if (recentIdsArr.length && opts.hardExcludeRecent !== false) {
+    const played = new Set(recentIdsArr.map(String));
     const unplayed = pool.filter((s) => !played.has(String(s.id)));
     if (unplayed.length >= Math.max(limit * 2, 12)) pool = unplayed;
   }
 
   const seedKey = seeds.map((s) => String(s.id)).sort().join('|') + (opts.seedSalt || '');
   const rng = mulberry32(hashString(seedKey));
-  const recentSet = new Set((opts.recentlyPlayedIds || []).map(String));
+  const recentSet = new Set(recentIdsArr.map(String));
 
   // Optional collaborative score map (normalized to 0..1)
   const rawCollab = opts.collabScores;
@@ -904,7 +907,10 @@ function buildMixes(seeds, candidates, opts = {}) {
   if (rankedClusters.length < 2) return [];
 
   const mixes = [];
-  const usedIds = new Set((opts.recentlyPlayedIds || []).map(String));
+  const recentMixArr = Array.isArray(opts.recentlyPlayedIds)
+    ? opts.recentlyPlayedIds
+    : [...(opts.recentlyPlayedIds || [])];
+  const usedIds = new Set(recentMixArr.map(String));
 
   for (let m = 0; m < Math.min(maxMixes, rankedClusters.length); m++) {
     const clusterSeeds = rankedClusters[m].group;
