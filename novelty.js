@@ -44,6 +44,18 @@ class ImpressionStore {
     while (m.size > this.maxPerUser) m.delete(m.keys().next().value);
   }
 
+  getRecentIds(uid, now = Date.now()) {
+    const m = this.users.get(uid);
+    if (!m) return [];
+    const out = [];
+    for (const [id, timestamps] of m.entries()) {
+      if (Array.isArray(timestamps) && timestamps.some((t) => now - t < this.ttlMs)) {
+        out.push(id);
+      }
+    }
+    return out;
+  }
+
   /** How many times this song was shown to the user within windowMs. */
   count(uid, id, windowMs = DAY_MS, now = Date.now()) {
     const m = this.users.get(uid);
