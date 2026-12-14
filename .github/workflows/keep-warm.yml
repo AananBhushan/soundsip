@@ -1,0 +1,17 @@
+name: Keep Render Warm
+
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping /healthz
+        env:
+          HEALTHZ_URL: ${{ vars.RENDER_HEALTHZ_URL }}
+        run: |
+          URL="${HEALTHZ_URL:-https://soundsip-server.onrender.com/healthz}"
+          curl -fsS --max-time 25 "$URL" >/dev/null && echo "OK: $URL" || echo "Ping attempted: $URL"
