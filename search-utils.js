@@ -730,6 +730,10 @@ function rankSearchSongs(songs, query, tasteProfile = null, limit = 30, ctrData 
         const sLang = normalizeText(song.language || '');
         if (sLang && intentInfo.languages.includes(sLang)) intentBoost += 4.5;
         else if (sLang && intentInfo.intent === 'language') intentBoost -= 4.0;
+        const metaLower = `${song.title || ''} ${song.album || ''} ${song.artist || ''}`.toLowerCase();
+        if (intentInfo.intent === 'language' && /\b(nursery|rhymes?|lullaby|kids|poem|phonics)\b/.test(metaLower) && !/\b(nursery|rhymes?|kids|lullaby)\b/.test(normQ)) {
+          intentBoost -= 5.0;
+        }
       }
       if (intentInfo.yearMin != null) {
         const sy = parseInt(song.year, 10);

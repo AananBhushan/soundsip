@@ -1512,8 +1512,12 @@ async function searchCatalogByIntent(intentInfo, limit = 25) {
     hasStructured = true;
   }
   if (intentInfo.languages && intentInfo.languages.length) {
-    const lq = intentInfo.languages.map((l) => `"${l.replace(/"/g, '')}"`).join(',');
-    filters.push(`language=in.(${encodeURIComponent(lq)})`);
+    if (intentInfo.languages.length === 1) {
+      filters.push(`language=eq.${encodeURIComponent(intentInfo.languages[0])}`);
+    } else {
+      const lq = intentInfo.languages.map((l) => `"${l.replace(/"/g, '')}"`).join(',');
+      filters.push(`language=in.(${encodeURIComponent(lq)})`);
+    }
     hasStructured = true;
   }
   if (intentInfo.yearMin != null) {
@@ -2178,11 +2182,17 @@ app.get('/api/search/all', async (req, res) => {
     if (!cachedUpstream) {
       const { expanded, isMood } = expandMoodQuery(query);
       const effectiveQuery = isMood ? expanded : (initialIntent.intent === 'language' || initialIntent.intent === 'year' ? query : lookupQuery);
-      let [jioAll, jioSongsRaw, jioArtistsRaw] = await Promise.all([
+      const isEnglishQuery = initialIntent.intent === 'language' && initialIntent.languages && initialIntent.languages.includes('english');
+      let [jioAll, jioSongsRaw, jioArtistsRaw, extraEng1, extraEng2] = await Promise.all([
         jiosaavnSearchAll(effectiveQuery).catch(() => null),
         jiosaavnSearchSongs(effectiveQuery, Math.min(limit, 24)).catch(() => []),
-        jiosaavnSearchArtists(effectiveQuery, 8).catch(() => [])
+        jiosaavnSearchArtists(effectiveQuery, 8).catch(() => []),
+        isEnglishQuery ? jiosaavnSearchSongs('english pop hits', 18).catch(() => []) : Promise.resolve([]),
+        isEnglishQuery ? jiosaavnSearchSongs('billboard top hits', 16).catch(() => []) : Promise.resolve([])
       ]);
+      if (isEnglishQuery) {
+        jioSongsRaw = [...(extraEng1 || []), ...(extraEng2 || []), ...(jioSongsRaw || [])];
+      }
 
       let didYouMean = null;
       if ((!Array.isArray(jioSongsRaw) || jioSongsRaw.length === 0) && !isMood) {
