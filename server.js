@@ -5252,7 +5252,7 @@ app.get('/api/discover/reels', async (req, res) => {
     for (const id of recentMem) seenIds.add(String(id));
 
     const [signals, trendingRows, recentRows, exploreRows] = await Promise.all([
-      getUserSignals(uid).catch(() => null),
+      hydrateUserSignals(uid).catch(() => null),
       supabaseGet(
         'jiosaavn_catalog_cache?select=song_id,canonical_key,payload&is_canonical=eq.true&order=play_count.desc.nullslast&limit=80'
       ).catch(() => []),
@@ -5270,7 +5270,7 @@ app.get('/api/discover/reels', async (req, res) => {
     const unseenPool = rawPool.filter((s) => s && s.id && s.file && !seenIds.has(String(s.id)));
     const workingPool = unseenPool.length >= limit ? unseenPool : rawPool.filter((s) => s && s.id && s.file);
 
-    const allSeeds = signals && Array.isArray(signals.positiveSeeds) ? signals.positiveSeeds : [];
+    const allSeeds = signals && Array.isArray(signals.allSeeds) ? signals.allSeeds : [];
     let ranked = [];
     if (allSeeds.length && workingPool.length) {
       ranked = hybridRec.recommend(allSeeds, workingPool, {
