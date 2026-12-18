@@ -59,6 +59,33 @@ function verifyManifestSignature(manifest, signatureBase64, publicKeyPem) {
   }
 }
 
+function isAllowedReleaseDownloadUrl(rawUrl, allowedHostsEnv = process.env.RELEASE_ALLOWED_HOSTS) {
+  let u;
+  try {
+    u = new URL(String(rawUrl || '').trim());
+  } catch {
+    return false;
+  }
+  const allowLocalHttp = process.env.RELEASE_ALLOW_HTTP_LOCALHOST === '1' && process.env.NODE_ENV !== 'production';
+  const host = String(u.hostname || '').toLowerCase();
+  if (allowLocalHttp && u.protocol === 'http:' && (host === '127.0.0.1' || host === 'localhost')) {
+    return true;
+  }
+  if (u.protocol !== 'https:' || !host) return false;
+  const defaults = [
+    'github.com',
+    'objects.githubusercontent.com',
+    'release-assets.githubusercontent.com',
+    'api.github.com'
+  ];
+  const custom = String(allowedHostsEnv || '')
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  const allowlist = [...defaults, ...custom];
+  return allowlist.some((allowed) => host === allowed || (allowed.includes('githubusercontent.com') && host.endsWith('.' + allowed)));
+}
+
 function formatDesktopFallback(platform) {
   const version = (process.env.SOUNDSIP_DESKTOP_VERSION || '0.1.0').trim();
   const releaseNotes =
@@ -181,6 +208,9 @@ function registerReleaseRoutes(app, deps) {
       if (!platform || !version || !downloadUrl) {
         return res.status(400).json({ error: 'platform, version, and downloadUrl are required.' });
       }
+      if (!isAllowedReleaseDownloadUrl(downloadUrl)) {
+        return res.status(400).json({ error: 'downloadUrl must be HTTPS from an allowed release host.' });
+      }
       const row = {
         platform,
         channel,
@@ -231,5 +261,6 @@ module.exports = {
   canonicalManifestPayload,
   signManifest,
   verifyManifestSignature,
+  isAllowedReleaseDownloadUrl,
   registerReleaseRoutes
 };

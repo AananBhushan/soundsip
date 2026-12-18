@@ -13,5 +13,7 @@ jobs:
         env:
           HEALTHZ_URL: ${{ vars.RENDER_HEALTHZ_URL }}
         run: |
-          URL="${HEALTHZ_URL:-https://soundsip-server.onrender.com/healthz}"
-          curl -fsS --max-time 25 "$URL" >/dev/null && echo "OK: $URL" || echo "Ping attempted: $URL"
+          URL="${HEALTHZ_URL:-https://soundsip-tpc1.onrender.com/healthz}"
+          echo "Pinging $URL"
+          curl -fsS --retry 2 --retry-delay 5 --max-time 30 "$URL"
+          echo ""

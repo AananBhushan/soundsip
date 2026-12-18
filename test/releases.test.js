@@ -7,8 +7,32 @@ const {
   compareSemver,
   isUpdateAvailable,
   signManifest,
-  verifyManifestSignature
+  verifyManifestSignature,
+  isAllowedReleaseDownloadUrl
 } = require('../releases');
+
+test('isAllowedReleaseDownloadUrl allows trusted HTTPS release hosts and rejects others', () => {
+  assert.strictEqual(
+    isAllowedReleaseDownloadUrl('https://github.com/AananBhushan/soundsip/releases/download/v1.0.0/setup.exe'),
+    true
+  );
+  assert.strictEqual(
+    isAllowedReleaseDownloadUrl('https://objects.githubusercontent.com/github-production-release-asset/123'),
+    true
+  );
+  assert.strictEqual(
+    isAllowedReleaseDownloadUrl('http://github.com/AananBhushan/soundsip/releases/download/v1.0.0/setup.exe'),
+    false
+  );
+  assert.strictEqual(
+    isAllowedReleaseDownloadUrl('https://evil.example.com/setup.exe'),
+    false
+  );
+  assert.strictEqual(
+    isAllowedReleaseDownloadUrl('https://localhost.attacker.com/setup.exe'),
+    false
+  );
+});
 
 test('compareSemver and isUpdateAvailable compare versions and versionCode accurately', () => {
   assert.strictEqual(compareSemver('1.2.0', '1.1.9'), 1);

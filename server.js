@@ -31,8 +31,11 @@ const {
   buildCorsOptions,
   createRateLimiter,
   requireAuthedActor: requireAuthedActorHelper,
+  resolveVerifiedUid,
   securityHeadersMiddleware,
-  requireAdminKey
+  requireAdminKey,
+  normalizeBearerToken,
+  isSafeOwnedStoragePath
 } = require('./security');
 const { createBondManager } = require('./bond');
 const { registerBattleRoutes } = require('./routes/battle');
@@ -111,11 +114,18 @@ const searchApiLimiter = createRateLimiter({
   keyPrefix: 'search',
   message: 'Too many search/catalog requests, please slow down.'
 });
+const pushLimiter = createRateLimiter({
+  windowMs: 60_000,
+  max: 20,
+  keyPrefix: 'push',
+  message: 'Too many push notification requests, please slow down.'
+});
 
 app.use('/api/auth', authLimiter);
 app.use('/api/battle/judge', aiJudgeLimiter);
 app.use('/api/search', searchApiLimiter);
 app.use('/api/jiosaavn', searchApiLimiter);
+app.use('/api/push', pushLimiter);
 
 // ---------- Health / Status ----------
 
@@ -129,7 +139,13 @@ app.get('/', (req, res) => {
 
 // Render health check
 app.get('/healthz', (req, res) => {
-  res.status(200).send('OK');
+  res.status(200).json({
+    ok: true,
+    status: 'ok',
+    service: 'soundsip-server',
+    commit: process.env.RENDER_GIT_COMMIT || process.env.GIT_COMMIT || null,
+    uptime: Math.round(process.uptime())
+  });
 });
 
 // ---------- Song Battle: AI Judge ----------
@@ -263,6 +279,8 @@ function extractJson(text) {
 
 app.post('/api/battle/judge', async (req, res) => {
   try {
+    const actor = await requireAuthedActor(req, res);
+    if (!actor) return;
     if (!OPENROUTER_API_KEY) {
       return res.status(500).json({ error: 'OPENROUTER_API_KEY not configured on server' });
     }
@@ -1715,7 +1733,9 @@ app.post('/api/push/join', async (req, res) => {
     if (!SUPABASE_URL || !SUPABASE_SERVICE_KEY) {
       return res.status(500).json({ error: 'SUPABASE_URL / SUPABASE_SERVICE_KEY not configured on server' });
     }
-    const { room_id: roomId, nickname, user_id: joinerId } = req.body || {};
+    const actor = await requireAuthedActor(req, res);
+    if (!actor) return;
+    const { room_id: roomId, nickname } = req.body || {};
     if (!roomId || typeof roomId !== 'string' || !/^[A-Z0-9]{6}$/.test(roomId)) {
       return res.status(400).json({ error: 'room_id must be a 6-character room code' });
     }
@@ -1723,7 +1743,14 @@ app.post('/api/push/join', async (req, res) => {
       return res.status(400).json({ error: 'nickname is required' });
     }
 
-    const { tokens } = await listRecipientTokens(roomId, joinerId);
+    const membership = await supabaseGet(
+      `battle_players?select=id&room_id=eq.${encodeURIComponent(roomId)}&user_id=eq.${encodeURIComponent(actor)}&limit=1`
+    ).catch(() => []);
+    if (!Array.isArray(membership) || membership.length === 0) {
+      return res.status(403).json({ error: 'You must join the room before sending notifications.' });
+    }
+
+    const { tokens } = await listRecipientTokens(roomId, actor);
     if (tokens.length === 0) return res.json({ sent: 0, failed: 0, recipients: 0 });
 
     const projectId = (() => {
@@ -1791,7 +1818,7 @@ app.get('/api/home', async (req, res) => {
     if (!SUPABASE_URL || !SUPABASE_SERVICE_KEY) {
       return res.status(500).json({ error: 'SUPABASE_URL / SUPABASE_SERVICE_KEY not configured on server' });
     }
-    const uid = sanitizeUid(req.query.uid);
+    const uid = await resolveAuthedUid(req);
     const cacheKey = 'home:' + (uid || 'guest');
     const hit = recCache.get(cacheKey);
     if (hit) return res.json(hit);
@@ -2080,7 +2107,7 @@ app.get('/api/search/suggest', async (req, res) => {
  */
 app.get('/api/search/recommendations', async (req, res) => {
   try {
-    const uid = sanitizeUid(req.query.uid);
+    const uid = await resolveAuthedUid(req);
     const cacheKey = 'recs:' + (uid || 'guest');
     const hit = recCache.get(cacheKey);
     if (hit) return res.json(hit);
@@ -2156,7 +2183,7 @@ app.get('/api/search/recommendations', async (req, res) => {
 app.get('/api/search/all', async (req, res) => {
   try {
     const query = String(req.query.query || req.query.q || '').trim().slice(0, 80);
-    const uid = sanitizeUid(req.query.uid);
+    const uid = await resolveAuthedUid(req);
     const limit = Math.min(Number(req.query.limit) || 20, 40);
     if (!query) {
       return res.json({ topResult: null, didYouMean: null, songs: [], artists: [], albums: [], playlists: [] });
@@ -2321,7 +2348,7 @@ app.get('/api/search/songs', async (req, res) => {
     const query = String(req.query.query || '').trim();
     if (!query) return res.json({ success: true, data: { total: 0, results: [] } });
     const limit = Math.min(Number(req.query.limit) || 20, 40);
-    const uid = sanitizeUid(req.query.uid);
+    const uid = await resolveAuthedUid(req);
     const intentInfo = parseSearchIntent(query);
     const normKey = intentInfo.normalizedQuery || normalizeText(query);
     const [rawResults, signals, ctrData] = await Promise.all([
@@ -2413,7 +2440,7 @@ app.get('/api/recommendations/eval', requireAdminKey(), async (req, res) => {
   }
 });
 
-app.post('/api/recommendations/backfill-cache', async (req, res) => {
+app.post('/api/recommendations/backfill-cache', requireAdminKey(), async (req, res) => {
   try {
     if (!requireSupabase(res)) return;
     const [pb, rec, fav, existing] = await Promise.all([
@@ -2489,7 +2516,7 @@ async function warmJioCatalog() {
   return warmCatalogInFlight;
 }
 
-app.post('/api/recommendations/warm-catalog', async (req, res) => {
+app.post('/api/recommendations/warm-catalog', requireAdminKey(), async (req, res) => {
   try {
     const result = await warmJioCatalog();
     res.json(result);
@@ -3090,7 +3117,7 @@ app.delete('/api/songs/:songId/push', async (req, res) => {
 
 app.get('/api/jiosaavn/home', async (req, res) => {
   try {
-    const uid = sanitizeUid(req.query.uid);
+    const uid = await resolveAuthedUid(req);
     const cacheKey = 'jhome:' + (uid || 'guest');
     const hit = recCache.get(cacheKey);
     if (hit) return res.json(hit);
@@ -3423,7 +3450,7 @@ app.get('/api/jiosaavn/radio', async (req, res) => {
   try {
     const songId = String(req.query.songId || '').trim();
     if (!songId) return res.status(400).json({ error: 'songId is required' });
-    const uid = sanitizeUid(req.query.uid);
+    const uid = await resolveAuthedUid(req);
     const limit = Math.min(Number(req.query.limit) || 20, 35);
     const excludeParam = String(req.query.exclude || '')
       .split(',').map((s) => s.trim()).filter(Boolean);
@@ -3615,7 +3642,7 @@ app.get('/api/jiosaavn/similar', async (req, res) => {
   try {
     const songId = String(req.query.songId || '').trim();
     if (!songId) return res.status(400).json({ error: 'songId is required' });
-    const uid = sanitizeUid(req.query.uid);
+    const uid = await resolveAuthedUid(req);
     const limit = Math.min(Number(req.query.limit) || 20, 35);
     const excludeParam = String(req.query.exclude || '')
       .split(',').map((s) => s.trim()).filter(Boolean);
@@ -3997,23 +4024,20 @@ async function getAuthedUser(req) {
   } catch (err) { return null; }
 }
 
-// Resolve who is acting: the validated Bearer user wins; otherwise trust a
-// well-formed uuid in the body (battle stays anonymous; user tables accept it).
-async function resolveActor(req, body = {}) {
-  const authed = await getAuthedUser(req);
-  if (authed && authed.id) return authed.id;
-  return uuidOrNull(body.user_id);
-}
-
 // Strict actor check for private user data: requires verified Bearer token
 // and rejects mismatched `?uid=` query parameters.
 async function requireAuthedActor(req, res) {
   return requireAuthedActorHelper(req, res, getAuthedUser, uuidOrNull);
 }
 
+async function resolveAuthedUid(req) {
+  return resolveVerifiedUid(req, getAuthedUser, uuidOrNull);
+}
+
 function goTrueHeaders(token) {
   const h = { apikey: SUPABASE_SERVICE_KEY };
-  if (token) h.Authorization = 'Bearer ' + token;
+  const clean = normalizeBearerToken(token);
+  if (clean) h.Authorization = 'Bearer ' + clean;
   return h;
 }
 
@@ -4616,7 +4640,7 @@ app.delete('/api/auth/devices/:deviceId', async (req, res) => {
 
 // ---------- Library songs (uploader-facing richer shape) ----------
 
-function toClientLibrarySong(row) {
+function toClientLibrarySong(row, viewerId = null) {
   return {
     id: row.id,
     title: row.title,
@@ -4627,7 +4651,7 @@ function toClientLibrarySong(row) {
     cover: storageUrl('covers', row.cover_path),
     genre: row.genre || '',
     uploaderId: row.uploader_id || null,
-    storagePath: row.storage_path || null,
+    storagePath: viewerId && row.uploader_id === viewerId ? (row.storage_path || null) : null,
     isJioSaavn: false
   };
 }
@@ -4635,8 +4659,10 @@ function toClientLibrarySong(row) {
 app.get('/api/library/songs', async (req, res) => {
   try {
     if (!requireSupabase(res)) return;
+    const viewer = await getAuthedUser(req).catch(() => null);
+    const viewerId = viewer && viewer.id ? viewer.id : null;
     const rows = await supabaseGet('songs?select=id,title,artist,album,duration,file_path,cover_path,uploader_id,storage_path&order=id');
-    res.json((rows || []).map(toClientLibrarySong));
+    res.json((rows || []).map((r) => toClientLibrarySong(r, viewerId)));
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -4649,6 +4675,9 @@ app.post('/api/library/songs', async (req, res) => {
     if (!actor) return;
     const { title, artist, album, duration, file_path, cover_path, storage_path } = req.body || {};
     if (!title || !artist) return res.status(400).json({ error: 'Title and artist are required.' });
+    if (storage_path && !isSafeOwnedStoragePath(storage_path, actor)) {
+      return res.status(403).json({ error: 'Invalid storage_path for authenticated user.' });
+    }
 
     const ins = await supabaseReq('POST', 'songs?select=*', {
       title, artist,
@@ -4656,7 +4685,7 @@ app.post('/api/library/songs', async (req, res) => {
       duration: Number(duration) || 0,
       file_path,
       cover_path: cover_path || null,
-      storage_path: storage_path || null,
+      storage_path: storage_path ? String(storage_path).trim() : null,
       uploader_id: actor
     }, { prefer: 'return=representation' });
     if (!ins.ok) {
@@ -4664,7 +4693,7 @@ app.post('/api/library/songs', async (req, res) => {
     }
     const row = Array.isArray(ins.body) ? ins.body[0] : ins.body || {};
     catalogCache.rows = null;
-    res.json(toClientLibrarySong(row));
+    res.json(toClientLibrarySong(row, actor));
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -4685,10 +4714,10 @@ app.delete('/api/library/songs/:id', async (req, res) => {
       return res.status(del.status || 500).json({ error: (del.body && del.body.message) || 'Could not delete song.' });
     }
     catalogCache.rows = null;
-    // Best-effort cleanup of the uploaded audio object.
-    if (row && row.storage_path) {
+    // Best-effort cleanup of the uploaded audio object owned by actor.
+    if (row && row.storage_path && isSafeOwnedStoragePath(row.storage_path, actor)) {
       try {
-        const path = row.storage_path.split('/').map(encodeURIComponent).join('/');
+        const path = row.storage_path.trim().split('/').map(encodeURIComponent).join('/');
         await fetch(SUPABASE_URL + '/storage/v1/object/user-songs/' + path, {
           method: 'DELETE',
           headers: { apikey: SUPABASE_SERVICE_KEY, Authorization: 'Bearer ' + SUPABASE_SERVICE_KEY }
@@ -5259,17 +5288,18 @@ app.post('/api/lyrics/romanize', (req, res) => {
 app.post('/api/lyrics/report-spelling', async (req, res) => {
   try {
     if (!requireSupabase(res)) return;
-    const { song_id, line_text, suggested_roman, note } = req.body || {};
+    const { song_id, line_text, suggested_roman, suggested_text, language, note } = req.body || {};
     if (!song_id || !line_text) {
       return res.status(400).json({ error: 'song_id and line_text are required.' });
     }
     const authedUser = await getAuthedUser(req).catch(() => null);
+    const suggestedVal = suggested_text || suggested_roman;
     const r = await supabaseReq('POST', 'lyrics_spelling_reports', {
       song_id: String(song_id),
       user_id: authedUser ? uuidOrNull(authedUser.id) : null,
       line_text: String(line_text).slice(0, 500),
-      suggested_roman: suggested_roman ? String(suggested_roman).slice(0, 500) : null,
-      note: note ? String(note).slice(0, 500) : null
+      suggested_text: suggestedVal ? String(suggestedVal).slice(0, 500) : null,
+      language: language ? String(language).slice(0, 40) : (note ? String(note).slice(0, 40) : null)
     }, { prefer: 'return=minimal' }).catch((err) => ({ ok: false, err }));
     if (r && !r.ok && r.err && !isMissingDbObject(r.err)) {
       return res.status(500).json({ error: r.err.message || 'Could not save report.' });
@@ -5406,15 +5436,29 @@ app.get('/api/discover/reels', async (req, res) => {
 app.put('/api/lyrics', async (req, res) => {
   try {
     if (!requireSupabase(res)) return;
-    const { song_id, content, synced, uploaded_by } = req.body || {};
+    const actor = await requireAuthedActor(req, res);
+    if (!actor) return;
+    const { song_id, content, synced } = req.body || {};
     if (song_id === undefined || song_id === null || !content) {
       return res.status(400).json({ error: 'song_id and content are required.' });
     }
+    const [profileRows, songRows] = await Promise.all([
+      supabaseGet('profiles?select=is_admin&id=eq.' + encodeURIComponent(actor) + '&limit=1').catch(() => []),
+      /^\d+$/.test(String(song_id))
+        ? supabaseGet('songs?select=uploader_id&id=eq.' + encodeURIComponent(song_id) + '&limit=1').catch(() => [])
+        : Promise.resolve([])
+    ]);
+    const isAdmin = Array.isArray(profileRows) && profileRows[0] && Boolean(profileRows[0].is_admin);
+    const isUploader = Array.isArray(songRows) && songRows[0] && songRows[0].uploader_id === actor;
+    if (!isAdmin && !isUploader) {
+      return res.status(403).json({ error: 'Admin or track uploader permission required to update lyrics.' });
+    }
+
     const upd = await supabaseReq('POST', 'song_lyrics?on_conflict=song_id', {
-      song_id,
-      content,
+      song_id: String(song_id),
+      content: String(content),
       synced: synced !== undefined ? !!synced : true,
-      uploaded_by: uploaded_by || null,
+      uploaded_by: actor,
       updated_at: new Date().toISOString()
     }, { prefer: 'resolution=merge-duplicates,return=minimal' });
     if (!upd.ok) {
@@ -5426,13 +5470,14 @@ app.put('/api/lyrics', async (req, res) => {
   }
 });
 
-// ---------- Song Battle (anonymous, service-key CRUD) ----------
+// ---------- Song Battle (authenticated & ownership-enforced CRUD) ----------
 registerBattleRoutes(app, {
   requireSupabase,
   supabaseGet,
   supabaseReq,
   storageUrl,
-  uuidOrNull
+  uuidOrNull,
+  requireAuthedActor
 });
 
 // ---------- Bond (Shared Live Listening / Jam Sessions) ----------

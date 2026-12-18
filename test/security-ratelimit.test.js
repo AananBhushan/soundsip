@@ -5,10 +5,14 @@ const assert = require('node:assert/strict');
 const {
   parseAllowedOrigins,
   buildCorsOptions,
+  getClientIp,
   createRateLimiter,
   requireAuthedActor,
+  resolveVerifiedUid,
   securityHeadersMiddleware,
-  requireAdminKey
+  requireAdminKey,
+  normalizeBearerToken,
+  isSafeOwnedStoragePath
 } = require('../security');
 
 function mockRes() {
@@ -31,10 +35,21 @@ function mockRes() {
   };
 }
 
-test('buildCorsOptions permits all when CORS_ORIGINS is unset', () => {
+test('buildCorsOptions fails closed when CORS_ORIGINS is unset', () => {
   assert.equal(parseAllowedOrigins(''), null);
   const opts = buildCorsOptions('');
-  assert.equal(opts.origin, true);
+  assert.equal(opts.origin, false);
+
+  const wildcardOpts = buildCorsOptions('*');
+  assert.equal(wildcardOpts.origin, '*');
+  assert.equal(wildcardOpts.credentials, false);
+});
+
+test('getClientIp ignores spoofed x-forwarded-for header and relies on req.ip', () => {
+  assert.equal(
+    getClientIp({ ip: '198.51.100.10', headers: { 'x-forwarded-for': '203.0.113.99' } }),
+    '198.51.100.10'
+  );
 });
 
 test('buildCorsOptions enforces allowlist while allowing native no-Origin requests', () => {
@@ -167,13 +182,15 @@ test('securityHeadersMiddleware sets baseline hardening headers', () => {
   assert.equal(res.headers['Referrer-Policy'], 'no-referrer');
 });
 
-test('requireAdminKey enforces x-admin-key or Bearer token when configured', () => {
-  const open = requireAdminKey('');
+test('requireAdminKey fails closed when unset and verifies key when configured', () => {
+  const closed = requireAdminKey('');
+  const unconfiguredRes = mockRes();
   let passed = false;
-  open({ headers: {} }, mockRes(), () => {
+  closed({ headers: {} }, unconfiguredRes, () => {
     passed = true;
   });
-  assert.equal(passed, true);
+  assert.equal(passed, false);
+  assert.equal(unconfiguredRes.statusCode, 503);
 
   const locked = requireAdminKey('secret-123');
   const deniedRes = mockRes();
@@ -195,4 +212,29 @@ test('requireAdminKey enforces x-admin-key or Bearer token when configured', () 
     bearerOk = true;
   });
   assert.equal(bearerOk, true);
+});
+
+test('resolveVerifiedUid ignores spoofed ?uid= when unauthenticated or mismatched', async () => {
+  const uuidOrNull = (v) =>
+    typeof v === 'string' && /^[0-9a-f-]{36}$/i.test(v) ? v : null;
+  const userA = '11111111-1111-1111-1111-111111111111';
+  const userB = '22222222-2222-2222-2222-222222222222';
+
+  assert.equal(await resolveVerifiedUid({ query: { uid: userA } }, async () => null, uuidOrNull), null);
+  assert.equal(await resolveVerifiedUid({ query: { uid: userB } }, async () => ({ id: userA }), uuidOrNull), null);
+  assert.equal(await resolveVerifiedUid({ query: {} }, async () => ({ id: userA }), uuidOrNull), userA);
+  assert.equal(await resolveVerifiedUid({ query: { uid: userA } }, async () => ({ id: userA }), uuidOrNull), userA);
+});
+
+test('normalizeBearerToken strips redundant Bearer prefix and isSafeOwnedStoragePath prevents IDOR', () => {
+  assert.equal(normalizeBearerToken('Bearer abc.def'), 'abc.def');
+  assert.equal(normalizeBearerToken('bearer   Bearer abc.def'), 'abc.def');
+  assert.equal(normalizeBearerToken('abc.def'), 'abc.def');
+
+  const userA = '11111111-1111-1111-1111-111111111111';
+  const userB = '22222222-2222-2222-2222-222222222222';
+  assert.equal(isSafeOwnedStoragePath(`${userA}/track.mp3`, userA), true);
+  assert.equal(isSafeOwnedStoragePath(`${userB}/track.mp3`, userA), false);
+  assert.equal(isSafeOwnedStoragePath(`${userA}/../${userB}/track.mp3`, userA), false);
+  assert.equal(isSafeOwnedStoragePath(`/${userA}/track.mp3`, userA), false);
 });
